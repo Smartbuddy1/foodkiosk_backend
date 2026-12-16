@@ -56,6 +56,7 @@ export function initSocket(server: HttpServer) {
     }
 
     socket.join("kds:"+user.restaurantId);
+    socket.join("account:"+user.id);
     socket.on("order:ready", async (payload: { orderId: number }) => {
       try {
         if(user.role === "admin") throw new Error("Read-only account");
@@ -84,3 +85,6 @@ export function broadcastOrderStatus(order: OrderDto) {
 }
 
 export function disconnectRestaurant(id:string){ io?.in("kds:"+id).disconnectSockets(true);io?.in("ready-display:"+id).disconnectSockets(true); }
+export function disconnectAccount(id: number) {
+  io?.in("account:"+id).disconnectSockets(true);
+}

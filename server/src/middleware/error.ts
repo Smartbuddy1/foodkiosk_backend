@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from "express";
 import { ZodError } from "zod";
+import { Prisma } from "@prisma/client";
 import { logger } from "../utils/logger.js";
 
 export class AppError extends Error {
@@ -32,6 +33,11 @@ export function errorHandler(error: unknown, _req: Request, res: Response, _next
     });
   }
 
+  if (error instanceof Prisma.PrismaClientKnownRequestError) {
+    if (error.code === "P2025") return res.status(404).json({message: "Record not found for this account."});
+    if (error.code === "P2002") return res.status(409).json({message: "That entry already exists. Choose a different name or email."});
+    if (error.code === "P2003") return res.status(409).json({message: "This change conflicts with a linked record."});
+  }
   logger.error("Unhandled API error", error);
   return res.status(500).json({ message: "Internal server error" });
 }

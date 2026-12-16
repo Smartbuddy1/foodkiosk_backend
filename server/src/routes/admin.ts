@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Router } from "express";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
@@ -33,8 +34,11 @@ adminRouter.use(asyncHandler(async(req,_res,next)=>{
 }));
 adminRouter.use((req, _res, next) => {
   if (!req.user?.restaurantId) return next(new AppError(403, "Client account required"));
-  if (req.user.role === "admin" && req.method !== "GET" && !(req.method === "POST" && req.path === "/menu/items"))
-    return next(new AppError(403, "Client admins can only create products"));
+  const menuWrite = req.method === "POST"
+    ? /^\/menu\/(items|categories)$/.test(req.path)
+    : ["PUT", "DELETE"].includes(req.method) && /^\/menu\/(items|categories)\/\d+$/.test(req.path);
+  if (req.user.role === "admin" && req.method !== "GET" && !menuWrite)
+    return next(new AppError(403, "Client admins can only manage their menu"));
   next();
 });
 
@@ -71,7 +75,7 @@ adminRouter.get(
   authorize(...ADMIN_ROLES),
   asyncHandler(async (req, res) => {
     const categories = await prisma.category.findMany({ where: { restaurantId: req.user!.restaurantId! }, orderBy: [{ displayOrder: "asc" }, { name: "asc" }] });
-    res.json({ categories });
+    res.json({ categories, restaurantId: req.user!.restaurantId });
   })
 );
 
@@ -86,6 +90,42 @@ adminRouter.post(
   })
 );
 
+adminRouter.put(
+  "/menu/categories/:id",
+  authorize(...ADMIN_ROLES),
+  asyncHandler(async (req, res) => {
+    const input = categoryWriteSchema.partial().parse(req.body);
+    const category = await prisma.category.update({
+      where: { id: Number(req.params.id), restaurantId: req.user!.restaurantId! },
+      data: input
+    });
+    await logActivity(req.user, "menu.category_update", { categoryId: category.id });
+    res.json({ category });
+  })
+);
+
+adminRouter.delete(
+  "/menu/categories/:id",
+  authorize(...ADMIN_ROLES),
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    const restaurantId = req.user!.restaurantId!;
+    if (await prisma.menuItem.count({where: { restaurantId, categoryId: id }}))
+      throw new AppError(409, "Move the products to another category first.");
+    await prisma.category.delete({ where: { id, restaurantId } });
+    await logActivity(req.user, "menu.category_delete", { categoryId: id });
+    res.status(204).end();
+  })
+);
+
+// Keep photo bytes out of the catalog polled by every kiosk. A new photo gets a new cache key.
+function productImage(value: string | undefined, restaurantId: string) {
+  if (!value?.startsWith("data:image/jpeg;base64,")) return { imageUrl: value, photo: undefined };
+  const id = randomUUID();
+  const jpeg = Buffer.from(value.slice("data:image/jpeg;base64,".length), "base64");
+  return { imageUrl: `/menu/photos/${id}?restaurantId=${encodeURIComponent(restaurantId)}`, photo: { id, jpeg } };
+}
+
 adminRouter.get(
   "/menu/items",
   authorize(...ADMIN_ROLES),
@@ -95,6 +135,7 @@ adminRouter.get(
       items: items.map((item) => ({
         ...item,
         price: Number(item.price),
+        allergens: item.allergens ? item.allergens.split(',') : [],
         variants: item.variants.map((variant) => ({
           ...variant,
           priceDelta: Number(variant.priceDelta)
@@ -111,6 +152,7 @@ adminRouter.post(
   asyncHandler(async (req, res) => {
     const input = menuItemWriteSchema.parse(req.body);
     if(!await prisma.category.findFirst({ where: { id: input.categoryId, restaurantId: req.user!.restaurantId! } })) throw new AppError(400,"Choose a category belonging to this client");
+    const image = productImage(input.imageUrl, req.user!.restaurantId!);
     const item = await prisma.menuItem.create({
       data: {
         restaurantId: req.user!.restaurantId!,
@@ -118,7 +160,8 @@ adminRouter.post(
         name: input.name,
         description: input.description,
         price: input.price,
-        imageUrl: input.imageUrl,
+        imageUrl: image.imageUrl!,
+        photo: image.photo ? {create: image.photo} : undefined,
         isVeg: input.isVeg,
         isVegan: input.isVegan,
         isAvailable: input.isAvailable,
@@ -140,18 +183,20 @@ adminRouter.put(
     const itemId = Number(req.params.id);
     await prisma.menuItem.findFirstOrThrow({ where: { id: itemId, restaurantId: req.user!.restaurantId! } });
     if(input.categoryId) await prisma.category.findFirstOrThrow({where:{id:input.categoryId, restaurantId:req.user!.restaurantId!}});
+    const image = productImage(input.imageUrl, req.user!.restaurantId!);
     const item = await prisma.$transaction(async (tx) => {
+      if (input.imageUrl !== undefined) await tx.menuPhoto.deleteMany({where:{itemId}});
       if (input.variants) await tx.itemVariant.deleteMany({ where: { itemId } });
       if (input.addons) await tx.itemAddon.deleteMany({ where: { itemId } });
       return tx.menuItem.update({
         where: { id: itemId, restaurantId: req.user!.restaurantId! },
         data: {
-        restaurantId: req.user!.restaurantId!,
-        categoryId: input.categoryId,
+          categoryId: input.categoryId,
           name: input.name,
           description: input.description,
           price: input.price,
-          imageUrl: input.imageUrl,
+          imageUrl: image.imageUrl,
+          photo: image.photo ? {create: image.photo} : undefined,
           isVeg: input.isVeg,
           isVegan: input.isVegan,
           isAvailable: input.isAvailable,
@@ -171,6 +216,8 @@ adminRouter.delete(
   authorize(...ADMIN_ROLES),
   asyncHandler(async (req, res) => {
     const itemId = Number(req.params.id);
+    if (await prisma.orderItem.count({where:{menuItemId:itemId, menuItem:{restaurantId:req.user!.restaurantId!}}}))
+      throw new AppError(409, "This product has orders. Mark it sold out to preserve order history.");
     await prisma.menuItem.delete({ where: { id: itemId, restaurantId: req.user!.restaurantId! } });
     await logActivity(req.user, "menu.item_delete", { itemId });
     res.status(204).send();
@@ -352,6 +399,7 @@ adminRouter.get(
   asyncHandler(async (req, res) => {
     res.json({
       settings: {
+        restaurantId: req.user!.restaurantId!,
         restaurantName: (await prisma.restaurant.findUniqueOrThrow({where:{id:req.user!.restaurantId!}})).name,
         gstNumber: env.RESTAURANT_GST_NUMBER,
         kioskIdleTimeoutSeconds: env.KIOSK_IDLE_TIMEOUT_SECONDS,

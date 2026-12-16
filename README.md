@@ -111,6 +111,13 @@ the matching webhook secret. Use `qr_code.credited` and retain
 
 ## Updates
 
+The client catalog release adds `menu_photos` and `users.session_version`
+through Prisma migrations. Back up the database and deploy this API before
+the matching web build. Include photo storage in backup capacity planning.
+The client admin can manage its own menu. Products used by existing orders
+must be marked sold out instead of deleted. Password changes require the
+current password and revoke previous sign-ins for that account.
+
 Before upgrades, back up the Food database with a compatible PostgreSQL client.
 For example, run the following on the database host with a local PostgreSQL
 administrator account:

@@ -363,6 +363,60 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
   );
   assert.equal(confirmation.status, "paid");
   assert.equal(confirmation.order.paymentMethod, "upi");
+  await t.test("A client manages its own catalog without changing another client's menu or order history", async () => {
+    async function write(path, method, body, expected = 200, account = 0) {
+      const response = await fetch(base + "/admin/" + path, {
+        method,
+        headers: {
+          Authorization: "Bearer " + tokens[account],
+          "x-client-id": b.product.restaurantId,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(body)
+      });
+      assert.equal(response.status, expected, method + " " + path);
+      if (expected !== 204) return response.json();
+    }
+    const {category} = await write("menu/categories", "POST", {name:"Wraps"}, 201);
+    assert.equal(category.restaurantId, a.product.restaurantId);
+    const input = {
+      categoryId: category.id, name: "Paneer wrap", price: 110.5, isVeg: true,
+      imageUrl: "https://example.com/wrap.jpg", allergens:["Milk"],
+      variants: [{label:"Regular",priceDelta:0}], addons:[{label:"Cheese",price:10}]
+    };
+    const {item} = await write("menu/items","POST",input,201);
+    const path = "menu/items/"+item.id;
+    const cat = "menu/categories/"+category.id;
+    await write(path,"PUT",{price:1},404,1);
+    await write(path,"DELETE",undefined,404,1);
+    await write(cat,"PUT",{name:"Another client"},404,1);
+    await write(path,"PUT",{categoryId:b.product.categoryId},404);
+    await write(path,"PUT",{imageUrl:"data:text/html,hello"},400);
+    await write(path,"PUT",{price:0},400);
+    await write("staff","POST",{},403);
+    await write("menu/items/"+a.product.id,"DELETE",undefined,409);
+    await write(cat,"DELETE",undefined,409);
+    const photo = Buffer.from("/9j/4AAQSkZJRgABAQEASABIAAD/2wBDACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIP/Z","base64");
+    await write(path,"PUT",{price:129.95,imageUrl:"data:image/jpeg;base64,"+photo.toString("base64")});
+    await write(path,"PUT",{isAvailable:false});
+    const getMenu = async () => (await (await fetch(base+"/menu/items?restaurantId="+a.product.restaurantId)).json()).items;
+    const product = (await getMenu()).find(row=>row.id===item.id);
+    assert.equal(product.price,129.95);
+    assert.equal(product.isAvailable,false);
+    assert.deepEqual(product.allergens,["Milk"]);
+    assert.equal(product.variants.length,1);
+    assert.equal(product.addons.length,1);
+    const image = await fetch(base+product.imageUrl);
+    assert.equal(image.headers.get("content-type"),"image/jpeg");
+    assert.deepEqual(Buffer.from(await image.arrayBuffer()),photo);
+    assert.equal((await fetch(base+product.imageUrl.replace(a.product.restaurantId,b.product.restaurantId))).status,404);
+    await write(cat,"PUT",{isActive:false});
+    assert.ok(!(await getMenu()).some(row=>row.id===item.id));
+    await write(path,"PUT",{imageUrl:input.imageUrl});
+    assert.equal((await fetch(base+product.imageUrl)).status,404);
+    await write(path,"DELETE",undefined,204);
+    await write(cat,"DELETE",undefined,204);
+  });
   await t.test("Simultaneous checkouts reserve distinct tokens", async () => {
     const pending = await Promise.all([create(), create(), create()]);
     const orders = await prisma.order.findMany({

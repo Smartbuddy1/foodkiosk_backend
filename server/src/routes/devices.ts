@@ -66,6 +66,8 @@ devicesRouter.post(
         name: z.string().trim().min(1).max(100),
       })
       .parse(req.body);
+    const client = await prisma.restaurant.findFirst({ where: { id: data.restaurantId, isActive: true } });
+    if (!client) throw new AppError(400, "Select an active client.");
     const key = randomBytes(32).toString("hex");
     const kiosk = await prisma.kiosk.create({
       data: { ...data, keyHash: hash(key) },

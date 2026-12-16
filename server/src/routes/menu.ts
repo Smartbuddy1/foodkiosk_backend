@@ -47,6 +47,19 @@ function serializeMenuItem(item: Awaited<ReturnType<typeof prisma.menuItem.findM
 }
 
 menuRouter.get(
+  "/photos/:id",
+  asyncHandler(async (req, res) => {
+    const photo = await prisma.menuPhoto.findFirst({
+      where: { id: req.params.id, item: { restaurantId: String(req.query.restaurantId) } },
+      select: { jpeg: true }
+    });
+    if (!photo) throw new AppError(404, "Photo not found");
+    res.set("Cache-Control", "public, max-age=86400, immutable");
+    res.type("image/jpeg").send(Buffer.from(photo.jpeg));
+  })
+);
+
+menuRouter.get(
   "/categories",
   asyncHandler(async (req, res) => {
     const restaurantId = String(req.query.restaurantId || "");
@@ -68,7 +81,7 @@ menuRouter.get(
       where: {
         restaurantId,
         categoryId,
-        category: { isActive: true },
+        category: { restaurantId, isActive: true },
         OR: search
           ? [
               { name: { contains: search } },
@@ -91,8 +104,8 @@ menuRouter.get(
   "/items/:id",
   asyncHandler(async (req, res) => {
     const restaurantId = req.query.restaurantId as string;
-    const item = await prisma.menuItem.findUnique({
-      where: { id: Number(req.params.id), restaurantId },
+    const item = await prisma.menuItem.findFirst({
+      where: { id: Number(req.params.id), restaurantId, category: { restaurantId, isActive: true } },
       include: {
         category: true,
         variants: true,

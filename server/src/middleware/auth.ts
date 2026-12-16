@@ -7,6 +7,7 @@ import { redis } from "../config/redis.js";
 import { AppError } from "./error.js";
 
 type JwtPayload = {
+  version?: number;
   sub: string;
   email: string;
   role: Role;
@@ -14,9 +15,10 @@ type JwtPayload = {
   restaurantId: string | null;
 };
 
-export function signAccessToken(user: Express.User) {
+export function signAccessToken(user: Express.User, version = 0) {
   return jwt.sign(
     {
+      version,
       email: user.email,
       role: user.role,
       name: user.name,
@@ -43,9 +45,9 @@ export async function resolveSession(token: string): Promise<Express.User> {
 
   const user = await prisma.user.findUnique({
     where: { id },
-    select: { email: true, name: true, role: true, restaurantId: true, restaurant: { select: { isActive: true } } }
+    select: { sessionVersion: true, email: true, name: true, role: true, restaurantId: true, restaurant: { select: { isActive: true } } }
   });
-  if (!user || user.email !== claims.email || user.role.toLowerCase() !== claims.role)
+  if (!user || user.sessionVersion !== (claims.version ?? 0) || user.email !== claims.email || user.role.toLowerCase() !== claims.role)
     throw new AppError(401, "Please sign in again");
   if (user.role !== "SUPER_ADMIN" && !user.restaurant?.isActive)
     throw new AppError(403, "Client suspended or unassigned");
