@@ -1,0 +1,364 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { once } from "node:events";
+
+test("Captured orders print once per acknowledgement and stay with their kiosk", async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), "food-test-"));
+  await writeFile(path.join(temp, "test.db"), "");
+  Object.assign(process.env, {
+    DATABASE_URL: "file:" + path.join(temp, "test.db").replaceAll("\\", "/"),
+    JWT_SECRET: randomUUID(),
+    RAZORPAY_KEY_ID: "test",
+    RAZORPAY_KEY_SECRET: randomUUID(),
+    RAZORPAY_WEBHOOK_SECRET: randomUUID(),
+  });
+  const require = createRequire(import.meta.url);
+  execFileSync(process.execPath, [
+    require.resolve("prisma/build/index.js"),
+    "migrate",
+    "deploy",
+    "--schema",
+    path.resolve(import.meta.dirname, "../prisma/schema.prisma"),
+  ]);
+  const { prisma } = await import("../dist/config/prisma.js");
+  const { createApp } = await import("../dist/app.js");
+  const { razorpay } = await import("../dist/services/paymentService.js");
+  const server = createApp().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+    await prisma.$disconnect();
+    await rm(temp, { recursive: true, force: true });
+  });
+  const base = "http://127.0.0.1:" + server.address().port + "/api";
+  async function post(route, body, key, code = 200, headers = {}) {
+    const r = await fetch(base + route, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-kiosk-key": key,
+        ...headers,
+      },
+      body: JSON.stringify(body),
+    });
+    assert.equal(r.status, code, route);
+    return code === 204 ? null : r.json();
+  }
+  const devices = [];
+  for (const name of ["Cafe A", "Cafe B"]) {
+    const key = randomUUID();
+    const tenant = await prisma.restaurant.create({
+      data: {
+        name,
+        kiosks: {
+          create: {
+            name,
+            keyHash: createHash("sha256").update(key).digest("hex"),
+          },
+        },
+        categories: { create: { name: "Food" } },
+      },
+      include: { categories: true },
+    });
+    const product = await prisma.menuItem.create({
+      data: {
+        restaurantId: tenant.id,
+        categoryId: tenant.categories[0].id,
+        name: "Soup",
+        description: "Tomato soup",
+        price: 100,
+        imageUrl: "/soup.jpg",
+      },
+    });
+    devices.push({ key, product });
+  }
+  const [a, b] = devices;
+  const payload = {
+    orderType: "dine_in",
+    paymentMethod: "upi",
+    items: [{ menuItemId: a.product.id, quantity: 1 }],
+  };
+  await post("/devices/heartbeat", { issue: "Printer issue" }, a.key);
+  await post("/payments/create", payload, a.key, 409);
+  await post("/devices/heartbeat", { issue: null }, a.key);
+  await post("/devices/heartbeat", { issue: null }, b.key);
+  await post("/payments/create", payload, b.key, 404);
+  await post(
+    "/payments/create",
+    { ...payload, paymentMethod: "cash" },
+    a.key,
+    400,
+  );
+
+  // Substitute only the remote gateway. Pricing, signatures, settlement, storage and queue are real.
+  await post(
+    "/payments/create",
+    { ...payload, paymentMethod: "card" },
+    a.key,
+    400,
+  );
+  let qr,
+    serial = 0;
+  let items = [];
+  razorpay.qrCode.create = async (data) =>
+    (qr = {
+      ...data,
+      id: "qr_fixture" + ++serial,
+      image_url: "https://rzp.io/i/example",
+      status: "active",
+      payments_count_received: 0,
+    });
+  razorpay.qrCode.fetchAllPayments = async (id) => {
+    assert.equal(id, qr.id);
+    return { items };
+  };
+  razorpay.qrCode.fetch = async () => qr;
+  razorpay.qrCode.close = async () => ({
+    ...qr,
+    status: "closed",
+    close_reason: "on_demand",
+  });
+  const create = () => post("/payments/create", payload, a.key);
+  await t.test(
+    "Takeaway pricing, coupon release, stock and QR gateway outages",
+    async () => {
+      const promo = await prisma.promoCode.create({
+        data: {
+          restaurantId: a.product.restaurantId,
+          code: "LUNCH",
+          discountType: "PERCENTAGE",
+          discountValue: 10,
+          minOrder: 150,
+          maxUses: 1,
+          validFrom: new Date(Date.now() - 60000),
+          validTo: new Date(Date.now() + 3600000),
+        },
+      });
+      const usage = async () =>
+        (await prisma.promoCode.findUniqueOrThrow({ where: { id: promo.id } }))
+          .usedCount;
+      const lunch = {
+        ...payload,
+        orderType: "takeaway",
+        promoCode: "lunch",
+        items: [{ menuItemId: a.product.id, quantity: 2 }],
+      };
+      assert.deepEqual(await post("/payments/quote", lunch, a.key), {
+        subtotal: 200,
+        tax: 10,
+        discount: 20,
+        packagingCharge: 10,
+        total: 200,
+      });
+      await post(
+        "/payments/quote",
+        { ...payload, promoCode: "lunch" },
+        a.key,
+        400,
+      );
+      await post(
+        "/payments/quote",
+        { ...lunch, promoCode: "missing" },
+        a.key,
+        404,
+      );
+      await prisma.menuItem.update({
+        where: { id: a.product.id },
+        data: { isAvailable: false },
+      });
+      await post("/payments/create", lunch, a.key, 409);
+      await prisma.menuItem.update({
+        where: { id: a.product.id },
+        data: { isAvailable: true },
+      });
+      const issue = razorpay.qrCode.create;
+      razorpay.qrCode.create = async () => {
+        throw Error("Simulated Razorpay downtime");
+      };
+      try {
+        await post("/payments/create", lunch, a.key, 502);
+        assert.equal(await usage(), 0);
+      } finally {
+        razorpay.qrCode.create = issue;
+      }
+      const attempt = await post("/payments/create", lunch, a.key);
+      assert.equal(attempt.amount, 20000);
+      assert.equal(await usage(), 1);
+      await post("/payments/create", lunch, a.key, 400);
+      for (let i = 0; i < 2; i++)
+        await post("/payments/qr-cancel", { id: attempt.id }, a.key);
+      assert.equal(await usage(), 0);
+      assert.equal(
+        (await post("/devices/heartbeat", { issue: null }, a.key)).ticket,
+        null,
+      );
+    },
+  );
+  const cancelled = await create();
+  assert.equal(
+    (await post("/payments/qr-cancel", { id: cancelled.id }, a.key)).status,
+    "closed",
+  );
+  const expired = await create();
+  await prisma.order.update({
+    where: { razorpayQrId: expired.id },
+    data: { qrExpiresAt: new Date(0) },
+  });
+  qr.status = "closed";
+  assert.equal(
+    (await post("/payments/qr-status", { id: expired.id }, a.key)).status,
+    "closed",
+  );
+
+  const checkout = await create();
+  assert.equal(qr.type, "upi_qr");
+  assert.equal(qr.usage, "single_use");
+  assert.equal(qr.fixed_amount, true);
+  assert.equal(qr.payment_amount, 10500);
+  assert.equal(checkout.amount, 10500);
+  assert.equal(checkout.imageUrl, qr.image_url);
+  assert.ok(checkout.expiresAt > Date.now() + 120000);
+  const query = { id: checkout.id };
+  const status = () => post("/payments/qr-status", query, a.key);
+  await post("/payments/qr-status", query, b.key, 404);
+  await post("/payments/qr-cancel", query, b.key, 404);
+  const payment = {
+    id: "pay_fixture",
+    amount: 10500,
+    currency: "INR",
+    status: "captured",
+    method: "upi",
+    captured: true,
+  };
+  for (const wrong of [
+    { amount: 100 },
+    { method: "card" },
+    { currency: "USD" },
+    { captured: false },
+    { status: "authorized" },
+  ]) {
+    items = [{ ...payment, ...wrong }];
+    assert.equal((await status()).status, "pending");
+  }
+  assert.equal(
+    (await post("/devices/heartbeat", { issue: null }, a.key)).ticket,
+    null,
+  );
+  const event = {
+    event: "qr_code.credited",
+    payload: {
+      qr_code: { entity: { id: checkout.id } },
+      payment: { entity: { id: payment.id } },
+    },
+  };
+  const webhookSignature = createHmac(
+    "sha256",
+    process.env.RAZORPAY_WEBHOOK_SECRET,
+  )
+    .update(JSON.stringify(event))
+    .digest("hex");
+  await post("/payments/webhook", event, "", 401, {
+    "x-razorpay-signature": "bad",
+  });
+  items = [payment];
+  for (let attempt = 0; attempt < 2; attempt++)
+    await post("/payments/webhook", event, "", 204, {
+      "x-razorpay-signature": webhookSignature,
+    });
+  const { order } = await status();
+  assert.equal((await status()).order.id, order.id);
+  assert.equal(order.paymentStatus, "paid");
+  assert.equal(
+    (await post("/devices/heartbeat", { issue: null }, b.key)).ticket,
+    null,
+  );
+  assert.equal(
+    (await post("/devices/heartbeat", { issue: null }, a.key)).ticket.id,
+    order.id,
+  );
+  await post("/devices/printed/" + order.id, {}, a.key, 204);
+  assert.equal(
+    (await post("/devices/heartbeat", { issue: null }, a.key)).ticket,
+    null,
+  );
+  const { signAccessToken } = await import("../dist/middleware/auth.js");
+  const tokens = [];
+  for (const restaurantId of [
+    a.product.restaurantId,
+    b.product.restaurantId,
+    null,
+  ]) {
+    const user = await prisma.user.create({
+      data: {
+        name: "Tester",
+        restaurantId,
+        email: randomUUID() + "@test.local",
+        passwordHash: "unused",
+        role: restaurantId ? "ADMIN" : "SUPER_ADMIN",
+      },
+    });
+    tokens.push(signAccessToken({ ...user, role: user.role.toLowerCase() }));
+  }
+  await prisma.order.update({
+    where: { id: order.id },
+    data: { createdAt: new Date("2026-03-31T18:30:00Z") },
+  });
+  async function report(index, params = "", status = 200) {
+    const r = await fetch(
+      base + "/reports?from=2026-04-01&to=2026-04-01" + params,
+      { headers: { Authorization: "Bearer " + tokens[index] } },
+    );
+    const result = await r.json();
+    assert.equal(r.status, status, JSON.stringify(result));
+    return result;
+  }
+  const daily = await report(0, "&q=pay_fixture");
+  const command = "/devices/" + daily.kiosks[0].id + "/check-update";
+  await post(command, {}, "", 403, { Authorization: "Bearer " + tokens[0] });
+  await post(command, {}, "", 204, { Authorization: "Bearer " + tokens[2] });
+  const version = {
+    issue: null,
+    agentVersion: "1.0.0",
+    updateStatus: "Current",
+  };
+  assert.equal(
+    (await post("/devices/heartbeat", version, b.key)).checkForUpdate,
+    false,
+  );
+  assert.equal(
+    (await post("/devices/heartbeat", version, a.key)).checkForUpdate,
+    true,
+  );
+  assert.equal(
+    (await post("/devices/heartbeat", version, a.key)).checkForUpdate,
+    false,
+  );
+  assert.equal(daily.summary.revenue, 105);
+  assert.equal(daily.rows[0].IST, "2026-04-01 00:00:00");
+  assert.equal((await report(1)).count, 0);
+  await report(1, "&clientId=" + a.product.restaurantId, 403);
+  await report(1, "&kioskId=" + daily.kiosks[0].id, 403);
+  assert.equal((await report(2, "&view=dishes&download=1")).rows[0].Gross, 100);
+  assert.equal((await report(2, "&view=analytics")).trend[0].value, 105);
+  assert.equal(
+    (await report(2, "&clientId=" + b.product.restaurantId)).count,
+    0,
+  );
+  items = [];
+  const polled = await create();
+  items = [{ ...payment, id: "pay_poll" }];
+  const confirmation = await post(
+    "/payments/qr-status",
+    { id: polled.id },
+    a.key,
+  );
+  assert.equal(confirmation.status, "paid");
+  assert.equal(confirmation.order.paymentMethod, "upi");
+});

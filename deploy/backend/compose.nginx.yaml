@@ -1,0 +1,4 @@
+services:
+  api:
+    ports:
+      - "127.0.0.1:${FOOD_API_PORT:-4010}:4000"

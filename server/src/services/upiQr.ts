@@ -1,0 +1,196 @@
+import { prisma } from "../config/prisma.js";
+import { broadcastNewOrder } from "../config/socket.js";
+import { AppError } from "../middleware/error.js";
+import { getOrder } from "./orderService.js";
+import { razorpay } from "./paymentService.js";
+
+function gateway() {
+  if (!razorpay)
+    throw new AppError(503, "Razorpay QR payments are not configured");
+  return razorpay.qrCode;
+}
+
+// A failed or cancelled QR must release its coupon reservation exactly once.
+async function failAttempt(id: number) {
+  await prisma.$transaction(async (tx) => {
+    const changed = await tx.order.updateMany({
+      where: { id, paymentStatus: "PENDING" },
+      data: { paymentStatus: "FAILED" },
+    });
+    if (!changed.count) return;
+    const order = await tx.order.findUniqueOrThrow({ where: { id } });
+    if (order.reservedPromoId)
+      await tx.promoCode.updateMany({
+        where: {
+          id: order.reservedPromoId,
+          restaurantId: order.restaurantId,
+          usedCount: { gt: 0 },
+        },
+        data: { usedCount: { decrement: 1 } },
+      });
+  });
+}
+
+export async function issueQr(order: { id: number; total: number }) {
+  const amount = Math.round(order.total * 100);
+  const closeBy = Math.floor(Date.now() / 1000) + 180;
+  try {
+    if (amount < 100)
+      throw new AppError(400, "UPI payment requires at least ₹1");
+    const qr = await gateway().create({
+      type: "upi_qr",
+      name: "Food Kiosk",
+      usage: "single_use",
+      fixed_amount: true,
+      payment_amount: amount,
+      close_by: closeBy,
+      notes: { food_order: String(order.id) },
+    });
+    if (
+      !qr.id ||
+      qr.type !== "upi_qr" ||
+      qr.status !== "active" ||
+      qr.usage !== "single_use" ||
+      !qr.fixed_amount ||
+      Number(qr.payment_amount) !== amount ||
+      !qr.image_url?.startsWith("https://")
+    )
+      throw new AppError(502, "Invalid QR response. Please try again.");
+    const expiresAt = (qr.close_by || closeBy) * 1000;
+    await prisma.order.update({
+      where: { id: order.id },
+      data: { razorpayQrId: qr.id, qrExpiresAt: new Date(expiresAt) },
+    });
+    return { id: qr.id, amount, imageUrl: qr.image_url, expiresAt };
+  } catch (error) {
+    await failAttempt(order.id);
+    if (error instanceof AppError) throw error;
+    throw new AppError(
+      502,
+      "Could not generate UPI QR. Please check Razorpay QR access.",
+    );
+  }
+}
+
+type Options = {
+  kioskId?: string;
+  cancel?: boolean;
+  creditedPaymentId?: string;
+};
+export async function checkQr(id: string, options: Options = {}) {
+  const order = await prisma.order.findUnique({ where: { razorpayQrId: id } });
+  if (!order || (options.kioskId && order.kioskId !== options.kioskId))
+    throw new AppError(404, "QR payment not found");
+  const paid = async () => ({
+    status: "paid" as const,
+    order: await getOrder(order.id, order.restaurantId),
+  });
+  if (order.paymentStatus === "PAID") return paid();
+  if (
+    order.paymentStatus !== "PENDING" &&
+    !(order.paymentStatus === "FAILED" && options.creditedPaymentId)
+  )
+    return { status: "closed" as const };
+  const api = gateway();
+  const expired =
+    !!order.qrExpiresAt && Date.now() >= order.qrExpiresAt.getTime();
+  let qr;
+  if (options.cancel || expired) {
+    qr = await api.fetch(id);
+    if (qr.status === "active" && options.cancel) {
+      try {
+        qr = await api.close(id);
+      } catch {
+        qr = await api.fetch(id);
+      }
+    }
+  }
+  // The QR payments endpoint associates the capture with this exact QR even when order_id is null.
+  const { items } = await api.fetchAllPayments(id, { count: 100 });
+  const payment = items.find(
+    (p) =>
+      p.status === "captured" &&
+      p.captured === true &&
+      p.method === "upi" &&
+      p.currency === "INR" &&
+      Number(p.amount) === Math.round(Number(order.total) * 100) &&
+      (!options.creditedPaymentId || options.creditedPaymentId === p.id),
+  );
+  if (payment) {
+    const changed = await prisma.$transaction(async (tx) => {
+      const won = await tx.order.updateMany({
+        where: { id: order.id, paymentStatus: order.paymentStatus },
+        data: {
+          paymentStatus: "PAID",
+          paymentMethod: "UPI",
+          razorpayPaymentId: payment.id,
+        },
+      });
+      if (
+        won.count &&
+        order.paymentStatus === "FAILED" &&
+        order.reservedPromoId
+      )
+        await tx.promoCode.updateMany({
+          where: {
+            id: order.reservedPromoId,
+            restaurantId: order.restaurantId,
+          },
+          data: { usedCount: { increment: 1 } },
+        });
+      return won.count;
+    });
+    const result = await paid();
+    if (result.order.paymentStatus !== "paid")
+      throw new AppError(409, "Payment confirmation pending");
+    if (changed) broadcastNewOrder(result.order);
+    return result;
+  }
+  if (options.creditedPaymentId)
+    throw new AppError(503, "Waiting for verified UPI capture");
+  if (
+    qr?.status === "closed" &&
+    !qr.payments_count_received &&
+    qr.close_reason !== "paid" &&
+    !items.some((p) => p.status === "captured" || p.status === "authorized")
+  ) {
+    await failAttempt(order.id);
+    const latest = await prisma.order.findUniqueOrThrow({
+      where: { id: order.id },
+    });
+    if (latest.paymentStatus === "PAID") return paid();
+    return { status: "closed" as const };
+  }
+  return { status: "pending" as const };
+}
+
+// Reconcile abandoned sessions after a kiosk reboot or a lost web callback.
+export function startQrReconciliation() {
+  if (!razorpay) return;
+  let busy = false;
+  const timer = setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const expired = await prisma.order.findMany({
+        where: {
+          paymentStatus: "PENDING",
+          razorpayQrId: { not: null },
+          qrExpiresAt: { lte: new Date() },
+        },
+        orderBy: { qrExpiresAt: "asc" },
+        take: 30,
+        select: { razorpayQrId: true },
+      });
+      for (const row of expired)
+        await checkQr(row.razorpayQrId!).catch(() =>
+          console.warn("UPI confirmation will retry"),
+        );
+    } catch {
+      console.warn("UPI reconciliation unavailable");
+    } finally {
+      busy = false;
+    }
+  }, 60000);
+  timer.unref();
+}

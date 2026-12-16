@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+runtime.env
+*.db*
+*.pem
+*.key
+logs/
+*.log
+*.tsbuildinfo
+client/vite.config.js
+client/vite.config.d.ts
+client/tailwind.config.js
+client/tailwind.config.d.ts

@@ -1,0 +1,6 @@
+CLIENT_URL=https://food.example.com
+CORS_ORIGIN=https://food.example.com
+JWT_SECRET=
+RAZORPAY_KEY_ID=
+RAZORPAY_KEY_SECRET=
+RAZORPAY_WEBHOOK_SECRET=

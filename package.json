@@ -1,0 +1,18 @@
+{
+  "name": "foodkiosk-backend",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": [
+    "shared",
+    "server"
+  ],
+  "scripts": {
+    "build": "npm -w @food/shared run build && npm -w server run build",
+    "dev": "npm -w @food/shared run build && npm -w server run dev",
+    "test": "npm run build && node --test server/tests/kiosk.test.mjs"
+  },
+  "engines": {
+    "node": ">=24",
+    "npm": ">=10"
+  }
+}

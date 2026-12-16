@@ -1,0 +1,16 @@
+**
+!package.json
+!package-lock.json
+!shared/package.json
+!shared/src/**
+!shared/tsconfig.json
+!server/package.json
+!server/tsconfig.json
+!server/src/**
+!server/prisma/schema.prisma
+!server/prisma/migrations/**
+!deploy/backend/bootstrap.mjs
+**/.env*
+**/node_modules
+**/*.db
+**/runtime.env

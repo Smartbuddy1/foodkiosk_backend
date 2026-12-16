@@ -1,0 +1,33 @@
+name: food-backend
+services:
+  api:
+    build:
+      context: ../..
+      dockerfile: deploy/backend/Dockerfile
+    restart: unless-stopped
+    env_file: runtime.env
+    logging:
+      options: {max-size: "10m", max-file: "4"}
+    volumes:
+      - database:/data
+    command: ["sh","-ec","./node_modules/.bin/prisma migrate deploy --schema server/prisma/schema.prisma && exec node server/dist/index.js"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:4000/api/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      API_HOST: ${API_HOST:?Set API_HOST}
+    ports: ["80:80","443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - tls:/data
+    depends_on:
+      api:
+        condition: service_healthy
+volumes:
+  database:
+  tls:
