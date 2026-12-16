@@ -1,7 +1,6 @@
 # Food Kiosk backend
 
-Express, Socket.IO and Prisma run on the API EC2. SQLite persists in the
-Compose database volume mounted at `/data`. Run one API replica. The web
+Express, Socket.IO and Prisma run on the API EC2. Connect the API to its own PostgreSQL database on the database host. The web
 application deploys from `Smartbuddy1/foodkiosk_frontend`.
 
 ## First deploy on the backend EC2
@@ -24,6 +23,21 @@ trailing slash). Set `JWT_SECRET` to a random secret of at least 32
 characters and set the three Razorpay settings for the intended merchant
 environment. Generate independent secrets with `openssl rand -hex 48`.
 The webhook secret must match the one configured in Razorpay.
+
+Add `DATABASE_URL` to `runtime.env`, including when upgrading from an older
+template. Substitute the private host and URL-encoded password:
+
+```dotenv
+DATABASE_URL=postgresql://food_kiosk_app:ENCODED_PASSWORD@DB_PRIVATE_HOST:5432/food_kiosk?schema=public&sslmode=require
+```
+
+This release initializes an empty Food database with a PostgreSQL baseline.
+The app role must own the Food database or have permission to create tables
+in its target schema. Existing SQLite data requires a separate data transfer.
+Prefer a checkout outside the Nginx document root. For an existing checkout
+under a website directory, store runtime secrets outside it. Set
+`FOOD_RUNTIME_ENV_FILE` in the Compose `.env` to the absolute path of the
+private runtime file. The default is `runtime.env` alongside compose.yaml.
 
 ```bash
 sudo docker compose -f compose.yaml -f compose.nginx.yaml up -d --build --wait api
@@ -66,22 +80,22 @@ the matching webhook secret. Use `qr_code.credited` and retain
 
 ## Updates
 
-Take a verified backup before upgrading. From `deploy/backend`, a SQLite online
-backup can be made with the following commands. Keep a protected off-host copy.
+Before upgrades, back up the Food database with a compatible PostgreSQL client.
+For example, run the following on the database host with a local PostgreSQL
+administrator account:
 
 ```bash
 umask 077
 mkdir -p ~/backups
-stamp=$(date -u +%Y%m%dT%H%M%SZ)
-sudo docker compose exec -T api sqlite3 /data/food.db ".backup '/data/backup-$stamp.db'"
-sudo docker compose exec -T api sqlite3 "/data/backup-$stamp.db" 'PRAGMA integrity_check'
-sudo docker compose cp "api:/data/backup-$stamp.db" "$HOME/backups/food-$stamp.db"
+backup=~/backups/food_kiosk-$(date -u +%Y%m%dT%H%M%SZ).dump
+sudo -u postgres pg_dump -Fc -d food_kiosk > "$backup" && pg_restore -l "$backup" > /dev/null
 ```
 
-After the integrity check returns `ok` and the backup has been saved, run
-`git pull --ff-only`, repeat the API-only Compose command above, then check
-health. Keep the runtime env and database volume across deployments.
-Migrations run at API startup.
+Keep a protected off-host copy and test restores into a disposable database.
+Pull the release with `git pull --ff-only`, repeat the API-only Compose command
+above and check health. Prisma applies pending migrations at startup.
 
-For local backend tests with Node 24, run `npm ci --include=dev`,
-`npm -w server run prisma:generate` and `npm test`. Tests use a temporary DB.
+For backend tests with Node 24, use `npm ci --include=dev`,
+`npm -w server run prisma:generate` and `npm test`. Set `TEST_DATABASE_URL`
+to a development PostgreSQL database before testing. The suite migrates a
+randomly named schema there and removes it after the tests.

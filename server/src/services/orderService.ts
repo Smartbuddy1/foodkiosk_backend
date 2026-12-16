@@ -194,6 +194,8 @@ export async function createOrder(
     options.paymentStatus ?? "pending";
 
   const order = await prisma.$transaction(async (tx) => {
+    // Serialize token allocation and coupon reservation across kiosks at one restaurant.
+    await tx.$queryRaw`SELECT id FROM restaurants WHERE id = ${restaurantId} FOR UPDATE`;
     const { discount, promoId } = await calculateDiscount(tx, input.promoCode, pricing.subtotal, restaurantId);
 
     const startOfDay = new Date();

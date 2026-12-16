@@ -1,3 +1,4 @@
+DATABASE_URL=postgresql://food_kiosk_app:ENCODED_PASSWORD@DB_PRIVATE_HOST:5432/food_kiosk?schema=public&sslmode=require
 CLIENT_URL=https://food.example.com
 CORS_ORIGIN=https://food.example.com
 JWT_SECRET=

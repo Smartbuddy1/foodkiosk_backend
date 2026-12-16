@@ -49,45 +49,46 @@ reportsRouter.get(
     if (f.kioskId && !kiosks.some((k) => k.id === f.kioskId))
       throw new AppError(403, "Unknown kiosk for this client");
     const match = f.q
-      ? sql` AND (instr(lower(coalesce(o.razorpay_payment_id,'')||' '||coalesce(o.razorpay_qr_id,o.razorpay_order_id,'')||' '||r.name||' '||coalesce(k.name,'')), lower(${f.q}))>0
+      ? sql` AND (strpos(lower(coalesce(o.razorpay_payment_id,'')||' '||coalesce(o.razorpay_qr_id,o.razorpay_order_id,'')||' '||r.name||' '||coalesce(k.name,'')), lower(${f.q}))>0
     OR CAST(o.token_number AS TEXT)=${f.q.replace(/^#/, "")}
-    OR EXISTS(SELECT 1 FROM order_items s JOIN menu_items m ON m.id=s.menu_item_id WHERE s.order_id=o.id AND instr(lower(m.name),lower(${f.q}))>0))`
+    OR EXISTS(SELECT 1 FROM order_items s JOIN menu_items m ON m.id=s.menu_item_id WHERE s.order_id=o.id AND strpos(lower(m.name),lower(${f.q}))>0))`
       : empty;
-    // SQLite stores Prisma DateTime values as epoch milliseconds. Scope every aggregation before joining line items.
+    // Prisma stores UTC timestamps. Scope every aggregation before joining line items.
     const scope = sql`FROM orders o JOIN restaurants r ON r.id=o.restaurant_id
     LEFT JOIN kiosks k ON k.id=o.kiosk_id AND k.restaurant_id=o.restaurant_id
-    WHERE o.created_at>=${from} AND o.created_at<${end}
+    WHERE o.created_at>=${new Date(from).toISOString()}::timestamp AND o.created_at<${new Date(end).toISOString()}::timestamp
     ${client ? sql`AND o.restaurant_id=${client}` : empty}
     ${f.kioskId ? sql`AND o.kiosk_id=${f.kioskId}` : empty}
-    ${f.method ? sql`AND o.payment_method=${f.method}` : empty}
+    ${f.method ? sql`AND o.payment_method=${f.method}::"PaymentMethod"` : empty}
     ${match}`;
     const paid = sql`${scope} AND o.payment_status='PAID'`;
     const transactions = f.view === "payments" ? scope : paid;
     const items = sql`FROM (SELECT o.id,o.restaurant_id,r.name AS client ${paid}) t
     JOIN order_items i ON i.order_id=t.id JOIN menu_items m ON m.id=i.menu_item_id AND m.restaurant_id=t.restaurant_id
     JOIN categories c ON c.id=m.category_id`;
-    const gross = sql`round(sum(i.quantity*round(i.unit_price*100))/100.0,2)`;
-    const sales = sql`round(sum(round(o.total*100))/100.0,2)`;
-    const dishes = sql`SELECT t.client AS Client,m.name AS Dish,c.name AS Category,sum(i.quantity) AS Quantity,
-    ${gross} AS Gross ${items} GROUP BY m.id ORDER BY Quantity DESC,m.id`;
-    const log = sql`SELECT strftime('%Y-%m-%d %H:%M:%S',o.created_at/1000,'unixepoch','+330 minutes') AS IST,
-    r.name AS Client,coalesce(k.name,'Unassigned') AS Kiosk,o.token_number AS Token,
-    coalesce(o.razorpay_qr_id,o.razorpay_order_id) AS GatewayReference,o.razorpay_payment_id AS Payment,o.payment_method AS Method,
-    o.payment_status AS State,round(o.subtotal,2) AS Subtotal,round(o.discount,2) AS Discount,round(o.tax,2) AS Tax,
-    round(o.packaging_charge,2) AS Packaging,round(o.total,2) AS Total,
-    (SELECT group_concat(i.quantity || ' x ' || m.name,', ') FROM order_items i JOIN menu_items m ON m.id=i.menu_item_id WHERE i.order_id=o.id) AS Items
+    const gross = sql`round(sum(i.quantity*round(i.unit_price*100))/100.0,2)::float8`;
+    const sales = sql`round(sum(round(o.total*100))/100.0,2)::float8`;
+    const dishes = sql`SELECT t.client AS "Client",m.name AS "Dish",c.name AS "Category",sum(i.quantity) AS "Quantity",
+    ${gross} AS "Gross" ${items} GROUP BY t.client,m.id,c.name ORDER BY "Quantity" DESC,m.id`;
+    const indiaTimestamp = sql`(o.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')`;
+    const log = sql`SELECT to_char(${indiaTimestamp},'YYYY-MM-DD HH24:MI:SS') AS "IST",
+    r.name AS "Client",coalesce(k.name,'Unassigned') AS "Kiosk",o.token_number AS "Token",
+    coalesce(o.razorpay_qr_id,o.razorpay_order_id) AS "GatewayReference",o.razorpay_payment_id AS "Payment",o.payment_method AS "Method",
+    o.payment_status AS "State",round(o.subtotal,2)::float8 AS "Subtotal",round(o.discount,2)::float8 AS "Discount",round(o.tax,2)::float8 AS "Tax",
+    round(o.packaging_charge,2)::float8 AS "Packaging",round(o.total,2)::float8 AS "Total",
+    (SELECT string_agg(i.quantity || ' x ' || m.name,', ' ORDER BY i.id) FROM order_items i JOIN menu_items m ON m.id=i.menu_item_id WHERE i.order_id=o.id) AS "Items"
     ${transactions} ORDER BY o.created_at DESC,o.id DESC`;
     const pageSize = 20;
     const limit = f.download ? 10001 : pageSize;
     const offset = f.download ? 0 : (f.page - 1) * pageSize;
-    const period = end - from > 62 * dayMs ? "%Y-%m" : "%Y-%m-%d";
+    const period = end - from > 62 * dayMs ? "YYYY-MM" : "YYYY-MM-DD";
     const result = await prisma.$transaction(async (db) => {
       const query = (s: Prisma.Sql) =>
         db.$queryRaw<Record<string, unknown>[]>(s);
       const [summary] =
         await query(sql`SELECT count(*) AS orders,coalesce(${sales},0) AS revenue,
-      coalesce(round(sum(o.tax),2),0) AS tax,coalesce(round(sum(o.discount),2),0) AS discount,
-      coalesce(round(sum(o.packaging_charge),2),0) AS packaging ${paid}`);
+      coalesce(round(sum(o.tax),2),0)::float8 AS tax,coalesce(round(sum(o.discount),2),0)::float8 AS discount,
+      coalesce(round(sum(o.packaging_charge),2),0)::float8 AS packaging ${paid}`);
       if (f.view === "analytics") {
         const series = async (key: Prisma.Sql) =>
           query(
@@ -96,7 +97,7 @@ reportsRouter.get(
         return {
           summary,
           trend: await series(
-            sql`strftime(${period},o.created_at/1000,'unixepoch','+330 minutes')`,
+            sql`to_char(${indiaTimestamp},${period})`,
           ),
           methods: await series(sql`o.payment_method`),
           fleet: await query(
@@ -106,7 +107,7 @@ reportsRouter.get(
             sql`SELECT c.name AS name,${gross} AS value ${items} GROUP BY c.name ORDER BY value DESC LIMIT 10`,
           ),
           top: await query(
-            sql`SELECT Client||' / '||Dish AS name,Quantity AS value FROM (${dishes}) LIMIT 10`,
+            sql`SELECT "Client"||' / '||"Dish" AS name,"Quantity" AS value FROM (${dishes}) ranked LIMIT 10`,
           ),
         };
       }

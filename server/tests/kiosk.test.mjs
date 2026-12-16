@@ -1,18 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { once } from "node:events";
 
 test("Captured orders print once per acknowledgement and stay with their kiosk", async (t) => {
-  const temp = await mkdtemp(path.join(tmpdir(), "food-test-"));
-  await writeFile(path.join(temp, "test.db"), "");
+  assert.ok(process.env.TEST_DATABASE_URL, "Set TEST_DATABASE_URL to a disposable PostgreSQL database");
+  const url = new URL(process.env.TEST_DATABASE_URL);
+  const schema = "food_test_" + randomUUID().replaceAll("-", "");
+  url.searchParams.set("schema", schema);
   Object.assign(process.env, {
-    DATABASE_URL: "file:" + path.join(temp, "test.db").replaceAll("\\", "/"),
+    DATABASE_URL: url.href,
     JWT_SECRET: randomUUID(),
     RAZORPAY_KEY_ID: "test",
     RAZORPAY_KEY_SECRET: randomUUID(),
@@ -34,8 +34,8 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
   t.after(async () => {
     server.closeAllConnections();
     await new Promise((r) => server.close(r));
+    await prisma.$executeRawUnsafe(`DROP SCHEMA "${schema}" CASCADE`);
     await prisma.$disconnect();
-    await rm(temp, { recursive: true, force: true });
   });
   const base = "http://127.0.0.1:" + server.address().port + "/api";
   async function post(route, body, key, code = 200, headers = {}) {
@@ -341,6 +341,8 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     false,
   );
   assert.equal(daily.summary.revenue, 105);
+  assert.equal((await report(0, "&method=UPI")).count, 1);
+  assert.equal((await report(0, "&method=CARD")).count, 0);
   assert.equal(daily.rows[0].IST, "2026-04-01 00:00:00");
   assert.equal((await report(1)).count, 0);
   await report(1, "&clientId=" + a.product.restaurantId, 403);
@@ -361,4 +363,12 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
   );
   assert.equal(confirmation.status, "paid");
   assert.equal(confirmation.order.paymentMethod, "upi");
+  await t.test("Simultaneous checkouts reserve distinct tokens", async () => {
+    const pending = await Promise.all([create(), create(), create()]);
+    const orders = await prisma.order.findMany({
+      where: { razorpayQrId: { in: pending.map(qr => qr.id) } },
+      select: { tokenNumber: true },
+    });
+    assert.equal(new Set(orders.map(o => o.tokenNumber)).size, pending.length);
+  });
 });
