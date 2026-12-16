@@ -32,7 +32,13 @@ export function createApp() {
       credentials: true
     })
   );
-  app.post("/api/payments/webhook",express.raw({type:"application/json"}),webhook);
+  if (env.PAYMENTS_ENABLED) {
+    app.post("/api/payments/webhook", express.raw({ type: "application/json" }), webhook);
+  } else {
+    app.use("/api/payments", (_req, res) => {
+      res.status(503).json({ message: "Payments are disabled" });
+    });
+  }
   app.use(express.json({ limit: "1mb" }));
 
   app.get("/api/health", asyncHandler(async (_req, res) => {
@@ -40,6 +46,7 @@ export function createApp() {
     res.json({
       ok: true,
       service: "food-kiosk-api",
+      paymentsEnabled: env.PAYMENTS_ENABLED,
       time: new Date().toISOString()
     });
   }));
@@ -48,7 +55,7 @@ export function createApp() {
   app.use("/api/auth", authRateLimiter, authRouter);
   app.use("/api/menu", menuRouter);
   app.use("/api/devices", devicesRouter);
-  app.use("/api/payments", paymentsRouter);
+  if (env.PAYMENTS_ENABLED) app.use("/api/payments", paymentsRouter);
   app.use("/api/kds", kdsRouter);
   app.use("/api/admin", authenticate, adminRouter);
   app.use("/api/super-admin", authenticate, superAdminRouter);

@@ -9,7 +9,7 @@
   "scripts": {
     "build": "npm -w @food/shared run build && npm -w server run build",
     "dev": "npm -w @food/shared run build && npm -w server run dev",
-    "test": "npm run build && node --test server/tests/kiosk.test.mjs"
+    "test": "npm run build && node --test server/tests/kiosk.test.mjs server/tests/payment-mode.test.mjs"
   },
   "engines": {
     "node": ">=24",

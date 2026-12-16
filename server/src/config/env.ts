@@ -17,6 +17,7 @@ const envSchema = z.object({
   JWT_EXPIRES_IN: z.string().default("8h"),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().default(15 * 60 * 1000),
   RATE_LIMIT_MAX: z.coerce.number().default(120),
+  PAYMENTS_ENABLED: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
   RAZORPAY_KEY_ID: z.string().optional(),
   RAZORPAY_KEY_SECRET: z.string().optional(),
   RAZORPAY_WEBHOOK_SECRET: z.string().optional(),
@@ -46,6 +47,8 @@ if (isProduction) {
   const origins = [env.CLIENT_URL, ...env.CORS_ORIGIN.split(",").map(o=>o.trim())];
   if (origins.some(o=>!o.startsWith("https://") || new URL(o).origin!==o) || !origins.slice(1).includes(env.CLIENT_URL))
     throw new Error("Configure matching HTTPS CLIENT_URL and CORS_ORIGIN origins without trailing slashes");
-  if (env.JWT_SECRET.length<32 || !env.RAZORPAY_KEY_ID?.trim() || !env.RAZORPAY_KEY_SECRET?.trim() || !env.RAZORPAY_WEBHOOK_SECRET?.trim())
-    throw new Error("Production requires a strong JWT secret of at least 32 characters and all Razorpay credentials");
+  if (env.JWT_SECRET.length < 32)
+    throw new Error("Production requires a JWT secret of at least 32 characters");
+  if (env.PAYMENTS_ENABLED && (!env.RAZORPAY_KEY_ID?.trim() || !env.RAZORPAY_KEY_SECRET?.trim() || !env.RAZORPAY_WEBHOOK_SECRET?.trim()))
+    throw new Error("Production payments require all three Razorpay credentials");
 }
