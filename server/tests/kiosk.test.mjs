@@ -426,6 +426,47 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     assert.equal(new Set(orders.map(o => o.tokenNumber)).size, pending.length);
   });
 
+  await t.test("Report and analytics agree on IST boundaries, kiosk IDs and paid amounts", async () => {
+    const restaurantId = a.product.restaurantId;
+    const kiosk = daily.kiosks[0];
+    const other = await prisma.kiosk.create({
+      data: { restaurantId, name: kiosk.name, keyHash: randomUUID() },
+    });
+    const makeOrder = async (time, paymentStatus, kioskId = kiosk.id) => {
+      await prisma.order.create({data:{
+        restaurantId, kioskId, paymentStatus, paymentMethod: "CASH",
+        orderType: "DINE_IN", tokenNumber: 42, subtotal: 21, tax: 1.05,
+        total: 22.05, createdAt: new Date(time),
+        items: {create: {menuItemId:a.product.id,quantity:2,unitPrice:10.5,customisations:{}}},
+      }});
+    };
+    await makeOrder("2024-03-31T18:29:59.999Z","PAID");
+    await makeOrder("2024-03-31T18:30:00.000Z","PAID");
+    await makeOrder("2024-08-31T18:30:00.000Z","PENDING");
+    await makeOrder("2024-09-01T00:00:00.000Z","REFUNDED");
+    await makeOrder("2024-11-01T00:00:00.000Z","FAILED");
+    await makeOrder("2025-03-31T18:29:59.999Z","PAID");
+    await makeOrder("2025-03-31T18:29:59.999Z","PAID",other.id);
+    await makeOrder("2025-03-31T18:30:00.000Z","PAID");
+    const query = async (view,filter="&kioskId="+kiosk.id) => {
+      const r=await fetch(base+"/reports?from=2024-04-01&to=2025-03-31&method=CASH&view="+view+filter,
+        {headers:{Authorization:"Bearer "+tokens[0]}});
+      assert.equal(r.status,200);
+      return r.json();
+    };
+    const report=await query("transactions");
+    const charts=await query("analytics");
+    assert.equal(report.count,2);
+    assert.equal(report.summary.revenue,44.1);
+    assert.equal(charts.summary.revenue,report.summary.revenue);
+    assert.deepEqual(charts.trend,[{name:"2024-04",value:22.05},{name:"2025-03",value:22.05}]);
+    assert.equal(charts.summary.gross,42);
+    assert.equal(charts.summary.units,4);
+    assert.equal((await query("dishes")).rows[0].Gross,42);
+    assert.equal((await query("payments")).count,5);
+    assert.equal((await query("analytics","")).fleet.length,2);
+    assert.equal((await query("transactions","&q=kiosk-"+String(kiosk.number).padStart(2,"0"))).count,2);
+  });
   await t.test("Project isolation, suspension and signed update checks", async()=>{
     const headers={Authorization:"Bearer "+tokens[2],"Content-Type":"application/json"};
     const restaurantId=a.product.restaurantId;

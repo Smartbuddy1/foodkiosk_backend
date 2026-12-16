@@ -12,7 +12,7 @@ const filters = z.object({
   to: z.string().date(),
   clientId: z.string().min(1).max(100).optional(),
   kioskId: z.string().min(1).max(100).optional(),
-  method: z.enum(["UPI", "CARD"]).optional(),
+  method: z.enum(["UPI", "CARD", "CASH"]).optional(),
   q: z.string().trim().max(100).default(""),
   view: z
     .enum(["transactions", "dishes", "analytics", "payments"])
@@ -48,8 +48,11 @@ reportsRouter.get(
     });
     if (f.kioskId && !kiosks.some((k) => k.id === f.kioskId))
       throw new AppError(403, "Unknown kiosk for this client");
+    // Match the public kiosk identifier shown by the dashboard and reports.
+    const machine = sql`'KIOSK-' || CASE WHEN k.number < 10 THEN '0' ELSE '' END || k.number::text`;
     const match = f.q
-      ? sql` AND (strpos(lower(coalesce(o.razorpay_payment_id,'')||' '||coalesce(o.razorpay_qr_id,o.razorpay_order_id,'')||' '||r.name||' '||coalesce(k.name,'')), lower(${f.q}))>0
+      ? sql` AND (strpos(lower(coalesce(o.razorpay_payment_id,'')||' '||coalesce(o.razorpay_qr_id,'')||' '||coalesce(o.razorpay_order_id,'')||' '||r.name||' '||coalesce(k.name,'')), lower(${f.q}))>0
+    OR upper(${f.q})=${machine}
     OR CAST(o.token_number AS TEXT)=${f.q.replace(/^#/, "")}
     OR EXISTS(SELECT 1 FROM order_items s JOIN menu_items m ON m.id=s.menu_item_id WHERE s.order_id=o.id AND strpos(lower(m.name),lower(${f.q}))>0))`
       : empty;
@@ -82,6 +85,7 @@ reportsRouter.get(
     const limit = f.download ? 10001 : pageSize;
     const offset = f.download ? 0 : (f.page - 1) * pageSize;
     const period = end - from > 62 * dayMs ? "YYYY-MM" : "YYYY-MM-DD";
+    // A capture during pagination/aggregation must not change the totals within this response.
     const result = await prisma.$transaction(async (db) => {
       const query = (s: Prisma.Sql) =>
         db.$queryRaw<Record<string, unknown>[]>(s);
@@ -89,6 +93,10 @@ reportsRouter.get(
         await query(sql`SELECT count(*) AS orders,coalesce(${sales},0) AS revenue,
       coalesce(round(sum(o.tax),2),0)::float8 AS tax,coalesce(round(sum(o.discount),2),0)::float8 AS discount,
       coalesce(round(sum(o.packaging_charge),2),0)::float8 AS packaging ${paid}`);
+      if (f.view === "analytics" || f.view === "dishes") {
+        const [dishTotals] = await query(sql`SELECT coalesce(sum(i.quantity),0) AS units,coalesce(${gross},0) AS gross ${items}`);
+        Object.assign(summary, dishTotals);
+      }
       if (f.view === "analytics") {
         const series = async (key: Prisma.Sql) =>
           query(
@@ -96,18 +104,19 @@ reportsRouter.get(
           );
         return {
           summary,
+          interval:period==="YYYY-MM"?"month":"day",
           trend: await series(
             sql`to_char(${indiaTimestamp},${period})`,
           ),
           methods: await series(sql`o.payment_method`),
           fleet: await query(
-            sql`SELECT r.name||' / '||coalesce(k.name,'Unassigned') AS name,${sales} AS value ${paid} GROUP BY r.id,k.id ORDER BY value DESC LIMIT 10`,
+            sql`SELECT coalesce(${machine}||' · '||k.name,'Unassigned')||' / '||r.name AS name,${sales} AS value ${paid} GROUP BY r.id,k.id ORDER BY value DESC LIMIT 10`,
           ),
           categories: await query(
             sql`SELECT c.name AS name,${gross} AS value ${items} GROUP BY c.name ORDER BY value DESC LIMIT 10`,
           ),
           top: await query(
-            sql`SELECT "Client"||' / '||"Dish" AS name,"Quantity" AS value FROM (${dishes}) ranked LIMIT 10`,
+            sql`SELECT "Dish"||' / '||"Client" AS name,"Quantity" AS value FROM (${dishes}) ranked LIMIT 10`,
           ),
         };
       }
@@ -125,7 +134,7 @@ reportsRouter.get(
         sql`${f.view === "dishes" ? dishes : log} LIMIT ${limit} OFFSET ${offset}`,
       );
       return { summary, count: count.n, rows, pageSize };
-    });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
     res.set("Cache-Control", "private, no-store");
     res
       .type("json")
