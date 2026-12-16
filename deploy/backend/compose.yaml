@@ -18,7 +18,13 @@ services:
     image: caddy:2-alpine
     restart: unless-stopped
     environment:
-      API_HOST: ${API_HOST:?Set API_HOST}
+      API_HOST: ${API_HOST:-}
+    command:
+      - sh
+      - -ec
+      - |
+        : "$${API_HOST:?Set API_HOST for the Caddy proxy}"
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
     ports: ["80:80","443:443"]
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro

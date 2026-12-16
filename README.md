@@ -16,7 +16,8 @@ cp -n runtime.example runtime.env
 chmod 600 .env runtime.env
 ```
 
-Set `API_HOST` in `.env` to the dedicated Food API DNS hostname. In
+With existing Nginx, the API-only Compose command below needs no `API_HOST`.
+Set `API_HOST` in `.env` when running the bundled Caddy proxy. In
 `runtime.env`, set `CLIENT_URL` and `CORS_ORIGIN` to the frontend HTTPS
 origin (for example `https://aaryainnovtech.com`, without the subpath or
 trailing slash). Set `JWT_SECRET` to a random secret of at least 32
