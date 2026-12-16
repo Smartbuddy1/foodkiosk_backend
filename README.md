@@ -137,3 +137,37 @@ For backend tests with Node 24, use `npm ci --include=dev`,
 `npm -w server run prisma:generate` and `npm test`. Set `TEST_DATABASE_URL`
 to a development PostgreSQL database before testing. The suite migrates a
 randomly named schema there and removes it after the tests.
+
+
+## Project management upgrade
+
+Back up the Food database first and deploy the API before the web UI.
+Migration `202612160004_projects` preserves existing kiosk IDs and pairing hashes.
+It creates a Default Project for each client with kiosks. New devices require
+an active client and matching active project. Suspend existing clients and
+disable previously used kiosks to preserve history.
+
+## Optional signed release notices
+
+The Windows agent uses its own configured HTTPS feed and verifies the Windows
+installer signature. The portal can request an immediate feed check from
+selected agents. All packaged agents also check at startup and hourly. This
+feature does not restrict distribution of the feed to selected machines.
+
+1. On a trusted release workstation generate an Ed25519 key once and keep it
+   in a private directory outside the repository. For example, run
+   `openssl genpkey -algorithm ED25519 -out /private/path/food-notice.pem`
+   with restrictive permissions. Keep this separate from the Windows signing certificate.
+2. Publish the publisher-signed NSIS installer, blockmap and latest.yml to
+   the configured feed. Verify the published version on a pilot device.
+3. From this checkout on the workstation run
+   `node deploy/sign-release.mjs /private/path/food-notice.pem 1.2.3`
+   with the actual version. The script signs the version notice and prints
+   the public setting. Add only that FOOD_RELEASE_PUBLIC_KEY line to the
+   API runtime environment and recreate the API container when configuring
+   or rotating the key. Publishing stays disabled without that setting.
+4. In Kiosk Updates select the generated .foodrelease file and the target
+   kiosks. Check release history against the reported agent versions.
+   The notice indicates the expected version. The feed determines the actual
+   version offered. The signature on the notice covers only the version.
+   Installation requires the packaged Windows agent and its idle window.

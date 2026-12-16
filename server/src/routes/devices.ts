@@ -1,6 +1,6 @@
-import {logActivity} from "../services/auditService.js";
+import { logActivity } from "../services/auditService.js";
 import { Router, type Request } from "express";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, createPublicKey, verify } from "node:crypto";
 import { z } from "zod";
 import { prisma } from "../config/prisma.js";
 import { authenticate, authorize } from "../middleware/auth.js";
@@ -15,9 +15,13 @@ export async function device(req: Request) {
   if (!key) throw new AppError(401, "Kiosk pairing required");
   const kiosk = await prisma.kiosk.findUnique({
     where: { keyHash: hash(key) },
-    include: { restaurant: true },
+    include: { restaurant: true, project: true },
   });
-  if (!kiosk?.enabled || !kiosk.restaurant.isActive)
+  if (
+    !kiosk?.enabled ||
+    !kiosk.restaurant.isActive ||
+    kiosk.project?.isActive === false
+  )
     throw new AppError(403, "Kiosk disabled");
   return kiosk;
 }
@@ -32,12 +36,19 @@ devicesRouter.get(
         : (req.user!.restaurantId ?? "");
     const devices = await prisma.kiosk.findMany({
       where: { restaurantId },
+      orderBy: { number: "desc" },
       select: {
         id: true,
         name: true,
+        number: true,
+        branch: true,
+        projectId: true,
+        project: { select: { name: true, isActive: true } },
         enabled: true,
         restaurantId: true,
-        agentVersion:true,updateStatus:true,lastSeen: true,
+        agentVersion: true,
+        updateStatus: true,
+        lastSeen: true,
         issue: true,
         restaurant: { select: { name: true, isActive: true } },
       },
@@ -46,11 +57,13 @@ devicesRouter.get(
       devices: devices.map((k) => ({
         ...k,
         status:
-          !k.enabled || !k.restaurant.isActive
+          !k.enabled || !k.restaurant.isActive || k.project?.isActive === false
             ? "Disabled"
             : !k.lastSeen || Date.now() - k.lastSeen.getTime() > 30000
               ? "Offline"
-              : k.issue ? "Offline" : "Online",
+              : k.issue
+                ? "Offline"
+                : "Online",
       })),
     });
   }),
@@ -63,11 +76,12 @@ devicesRouter.post(
     const data = z
       .object({
         restaurantId: z.string().uuid(),
+        branch: z.string().trim().max(100).optional(),
+        projectId: z.string().uuid(),
         name: z.string().trim().min(1).max(100),
       })
       .parse(req.body);
-    const client = await prisma.restaurant.findFirst({ where: { id: data.restaurantId, isActive: true } });
-    if (!client) throw new AppError(400, "Select an active client.");
+    await requireProject(data.restaurantId, data.projectId);
     const key = randomBytes(32).toString("hex");
     const kiosk = await prisma.kiosk.create({
       data: { ...data, keyHash: hash(key) },
@@ -75,31 +89,169 @@ devicesRouter.post(
     res.status(201).json({ id: kiosk.id, key });
   }),
 );
+async function requireProject(restaurantId: string, id: string) {
+  if (
+    !(await prisma.project.findFirst({
+      where: {
+        id,
+        restaurantId,
+        isActive: true,
+        restaurant: { isActive: true },
+      },
+    }))
+  )
+    throw new AppError(
+      400,
+      "Select an active project belonging to this client.",
+    );
+}
+
+devicesRouter.delete(
+  "/:id",
+  authenticate,
+  authorize("super_admin"),
+  asyncHandler(async (req, res) => {
+    const id = req.params.id;
+    if (await prisma.order.findFirst({ where: { kioskId: id } }))
+      throw new AppError(
+        409,
+        "This kiosk has orders. Disable it in Service instead.",
+      );
+    const removed = await prisma.kiosk.deleteMany({
+      where: { id, lastSeen: null, checks: { none: {} } },
+    });
+    if (!removed.count)
+      throw new AppError(
+        409,
+        "This kiosk has activity. Disable it in Service instead.",
+      );
+    res.sendStatus(204);
+  }),
+);
 devicesRouter.patch(
   "/:id",
   authenticate,
   authorize("super_admin"),
   asyncHandler(async (req, res) => {
-    await prisma.kiosk.update({
+    const data = z
+      .object({
+        enabled: z.boolean(),
+        name: z.string().trim().min(1).max(100),
+        branch: z.string().trim().max(100),
+        projectId: z.string().uuid(),
+      })
+      .partial()
+      .strict()
+      .parse(req.body);
+    const kiosk = await prisma.kiosk.findUniqueOrThrow({
       where: { id: req.params.id },
-      data: z.object({ enabled: z.boolean() }).parse(req.body),
+    });
+    if (data.projectId)
+      await requireProject(kiosk.restaurantId, data.projectId);
+    await prisma.kiosk.update({ where: { id: kiosk.id }, data });
+    res.sendStatus(204);
+  }),
+);
+const eligible = {
+  enabled: true,
+  restaurant: { isActive: true },
+  OR: [{ projectId: null }, { project: { isActive: true } }],
+};
+
+const releaseKey = () => process.env.FOOD_RELEASE_PUBLIC_KEY?.trim();
+devicesRouter.get(
+  "/updates",
+  authenticate,
+  authorize("super_admin"),
+  asyncHandler(async (_req, res) => {
+    const history = await prisma.updateCheck.findMany({
+      orderBy: { id: "desc" },
+      take: 100,
+    });
+    res.json({ history, canPublish: !!releaseKey() });
+  }),
+);
+
+// A release notice requests an update check. The agent alone chooses and verifies the executable.
+devicesRouter.post(
+  "/updates",
+  authenticate,
+  authorize("super_admin"),
+  asyncHandler(async (req, res) => {
+    const { ids, release } = z
+      .object({
+        ids: z.array(z.string().uuid()).min(1).max(500),
+        release: z
+          .object({
+            version: z
+              .string()
+              .max(40)
+              .regex(/^\d+\.\d+\.\d+$/),
+            signature: z.string().max(128),
+          })
+          .strict(),
+      })
+      .parse(req.body);
+    const key = releaseKey();
+    if (!key)
+      throw new AppError(503, "Configure the Food release public key first.");
+    const publicKey = createPublicKey({
+      key: Buffer.from(key, "base64"),
+      format: "der",
+      type: "spki",
+    });
+    if (
+      publicKey.asymmetricKeyType !== "ed25519" ||
+      !verify(
+        null,
+        Buffer.from("food-kiosk:" + release.version),
+        publicKey,
+        Buffer.from(release.signature, "base64"),
+      )
+    )
+      throw new AppError(400, "Invalid Food release signature.");
+    await prisma.$transaction(async (db) => {
+      const queued = await db.kiosk.updateMany({
+        where: {
+          id: { in: ids },
+          ...eligible,
+          agentVersion: { not: null },
+          NOT: { updateStatus: "Development" },
+        },
+        data: { updateStatus: "Check requested" },
+      });
+      if (queued.count !== ids.length)
+        throw new AppError(
+          409,
+          "Refresh and select eligible production kiosks.",
+        );
+      await db.updateCheck.updateMany({
+        where: { kioskId: { in: ids }, status: { in: ["Queued", "Checking"] } },
+        data: { status: "Superseded" },
+      });
+      await db.updateCheck.createMany({
+        data: ids.map((kioskId) => ({ kioskId, version: release.version })),
+      });
     });
     res.sendStatus(204);
   }),
 );
+
 devicesRouter.post(
   "/:id/check-update",
   authenticate,
   authorize("super_admin"),
-  asyncHandler(async(req,res)=>{
-    const change=await prisma.kiosk.updateMany({
-      where:{id:req.params.id,enabled:true,restaurant:{isActive:true}},
-      data:{updateStatus:"Check requested"}
+  asyncHandler(async (req, res) => {
+    const change = await prisma.kiosk.updateMany({
+      where: { id: req.params.id, ...eligible },
+      data: { updateStatus: "Check requested" },
     });
-    if(!change.count)throw new AppError(404,"Active kiosk required");
-    await logActivity(req.user,"kiosk.check-update",{kioskId:req.params.id});
+    if (!change.count) throw new AppError(404, "Active kiosk required");
+    await logActivity(req.user, "kiosk.check-update", {
+      kioskId: req.params.id,
+    });
     res.sendStatus(204);
-  })
+  }),
 );
 devicesRouter.post(
   "/heartbeat",
@@ -109,12 +261,54 @@ devicesRouter.post(
       .enum(["Printer issue", "Internet offline"])
       .nullable()
       .parse(req.body.issue);
-    const checkForUpdate=kiosk.updateStatus==="Check requested" && !!req.body.agentVersion;
+    const checkForUpdate =
+      kiosk.updateStatus === "Check requested" && !!req.body.agentVersion;
     // A new request arriving after the read must survive until the next heartbeat.
-    await prisma.kiosk.updateMany({
-      where: { id: kiosk.id, updateStatus:kiosk.updateStatus },
-      data: { lastSeen: new Date(), issue, ...z.object({agentVersion:z.string().max(40).optional(),updateStatus:z.enum(["Checking","Current","Downloading","Ready to install","Update failed","Development"]).optional()}).parse(req.body) },
+    const updated = await prisma.kiosk.updateMany({
+      where: { id: kiosk.id, updateStatus: kiosk.updateStatus },
+      data: {
+        lastSeen: new Date(),
+        issue,
+        ...z
+          .object({
+            agentVersion: z.string().max(40).optional(),
+            updateStatus: z
+              .enum([
+                "Checking",
+                "Current",
+                "Downloading",
+                "Ready to install",
+                "Update failed",
+                "Development",
+              ])
+              .optional(),
+          })
+          .parse(req.body),
+      },
     });
+    if (updated.count && req.body.agentVersion) {
+      const latest = await prisma.updateCheck.findFirst({
+        where: { kioskId: kiosk.id, status: { in: ["Queued", "Checking"] } },
+        orderBy: { id: "desc" },
+      });
+      if (latest) {
+        const status =
+          req.body.agentVersion === latest.version
+            ? "Version reported"
+            : checkForUpdate
+              ? "Checking"
+              : req.body.updateStatus === "Update failed"
+                ? "Failed"
+                : req.body.updateStatus === "Current"
+                  ? "Different version"
+                  : "Checking";
+        if (status !== latest.status)
+          await prisma.updateCheck.updateMany({
+            where: { id: latest.id, status: latest.status },
+            data: { status },
+          });
+      }
+    }
     const ticket = issue
       ? null
       : await prisma.order.findFirst({

@@ -425,4 +425,35 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     });
     assert.equal(new Set(orders.map(o => o.tokenNumber)).size, pending.length);
   });
+
+  await t.test("Project isolation, suspension and signed update checks", async()=>{
+    const headers={Authorization:"Bearer "+tokens[2],"Content-Type":"application/json"};
+    const restaurantId=a.product.restaurantId;
+    const data={restaurantId,name:"North"};
+    await post("/super-admin/projects",data,"",403,{Authorization:"Bearer "+tokens[0]});
+    const project=await post("/super-admin/projects",data,"",201,headers);
+    const device={...data,projectId:project.id};
+    await post("/devices",data,"",400,headers);
+    await post("/devices",{...device,restaurantId:b.product.restaurantId},"",400,headers);
+    const paired=await post("/devices",device,"",201,headers);
+    await post("/devices/heartbeat",version,paired.key);
+    const url=base+"/super-admin/projects/"+project.id;
+    assert.equal((await fetch(url,{method:"DELETE",headers})).status,409);
+    for(const isActive of [false,true]){
+      assert.equal((await fetch(url,{method:"PUT",headers,body:JSON.stringify({name:"West",isActive})})).status,200);
+      await post("/devices/heartbeat",version,paired.key,isActive?200:403);
+    }
+    const {generateKeyPairSync,sign}=await import("node:crypto");
+    const {privateKey,publicKey}=generateKeyPairSync("ed25519");
+    process.env.FOOD_RELEASE_PUBLIC_KEY=publicKey.export({type:"spki",format:"der"}).toString("base64");
+    const signature=sign(null,Buffer.from("food-kiosk:1.2.3"),privateKey).toString("base64");
+    const ids=[paired.id];
+    await post("/devices/updates",{ids,release:{version:"1.2.4",signature}},"",400,headers);
+    await post("/devices/updates",{ids,release:{version:"1.2.3",signature}},"",204,headers);
+    assert.equal((await post("/devices/heartbeat",version,paired.key)).checkForUpdate,true);
+    await post("/devices/heartbeat",{...version,agentVersion:"1.2.3"},paired.key);
+    const history=await (await fetch(base+"/devices/updates",{headers})).json();
+    assert.equal(history.history[0].status,"Version reported");
+    assert.equal((await fetch(base+"/devices/"+paired.id,{method:"DELETE",headers})).status,409);
+  });
 });

@@ -55,6 +55,9 @@ model Restaurant {
   isActive  Boolean     @default(true) @map("is_active")
   createdAt DateTime    @default(now()) @map("created_at")
 
+  kioskHeading String? @map("kiosk_heading")
+  kioskDescription String? @map("kiosk_description")
+  projects Project[]
   kiosks      Kiosk[]
   users       User[]
   categories  Category[]
@@ -225,7 +228,27 @@ model StaffActivityLog {
   @@map("staff_activity_log")
 }
 
+model Project {
+  id String @id @default(uuid())
+  restaurantId String @map("restaurant_id")
+  restaurant Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Restrict)
+  name String
+  description String @default("")
+  isActive Boolean @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at")
+  kiosks Kiosk[]
+
+  @@unique([restaurantId, name])
+  @@unique([id, restaurantId])
+  @@map("projects")
+}
+
 model Kiosk {
+  number Int @unique @default(autoincrement())
+  branch String?
+  projectId String? @map("project_id")
+  project Project? @relation(fields:[projectId, restaurantId],references:[id, restaurantId],onDelete:Restrict,onUpdate:Restrict)
+  checks UpdateCheck[]
   id String @id @default(uuid())
   restaurantId String @map("restaurant_id")
   restaurant Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
@@ -237,4 +260,15 @@ model Kiosk {
   issue String?
   enabled Boolean @default(true)
   @@map("kiosks")
+}
+
+model UpdateCheck {
+  id Int @id @default(autoincrement())
+  kioskId String @map("kiosk_id")
+  kiosk Kiosk @relation(fields:[kioskId],references:[id],onDelete:Restrict)
+  version String
+  requestedAt DateTime @default(now()) @map("requested_at")
+  status String @default("Queued")
+  @@index([kioskId, status])
+  @@map("update_checks")
 }

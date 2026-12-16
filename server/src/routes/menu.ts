@@ -7,7 +7,9 @@ import { asyncHandler } from "../utils/asyncHandler.js";
 export const menuRouter = Router();
 menuRouter.use(asyncHandler(async(req,_res,next)=>{
   const id=req.query.restaurantId;
-  if(typeof id !== "string" || !await prisma.restaurant.findFirst({where:{id,isActive:true}})) throw new AppError(404,"Active client required");
+  const brand=typeof id==='string' && await prisma.restaurant.findFirst({where:{id,isActive:true},select:{kioskHeading:true,kioskDescription:true}});
+  if(!brand) throw new AppError(404,"Active client required");
+  _res.locals.brand=brand;
   next();
 }));
 
@@ -67,7 +69,7 @@ menuRouter.get(
       where: { restaurantId, isActive: true },
       orderBy: [{ displayOrder: "asc" }, { name: "asc" }]
     });
-    res.json({ categories });
+    res.json({ categories, brand:res.locals.brand });
   })
 );
 
