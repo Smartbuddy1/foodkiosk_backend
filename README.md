@@ -72,15 +72,13 @@ location / {
 ```
 
 Check `sudo nginx -t` before reloading. Verify the public `/api/health`.
-Create the first super admin once. Substitute the owner's email; enter a
-14-72 character password at the prompt:
+Create the first super admin once from `deploy/backend`. Substitute the
+owner's email. Enter a unique 6-72 character password twice at the hidden
+prompts. Use a long password for this privileged account. The helper uses
+the Nginx Compose deployment and requires noninteractive sudo access to Docker.
 
 ```bash
-sudo -v
-read -rs -p "Super admin password " ADMIN_PASSWORD
-echo
-printf '%s' "$ADMIN_PASSWORD" | sudo docker compose exec -T api node bootstrap.mjs owner@example.com
-unset ADMIN_PASSWORD
+bash create-super-admin.sh owner@example.com
 ```
 
 Set up Razorpay QR Codes and the HTTPS `/api/payments/webhook` callback with

@@ -5,7 +5,7 @@ import {readFileSync} from "node:fs";
 const db=new PrismaClient();
 try {
   const email=z.string().email().parse(process.argv[2]);
-  const password=z.string().min(14).max(72).parse(readFileSync(0,"utf8").trimEnd());
+  const password=z.string().min(6).max(72).parse(readFileSync(0,"utf8").trimEnd());
   const passwordHash=await bcrypt.hash(password,12);
   await db.$transaction(async tx=>{
     if(await tx.user.count({where:{role:"SUPER_ADMIN"}})) throw new Error("A super admin already exists");
