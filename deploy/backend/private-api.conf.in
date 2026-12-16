@@ -1,0 +1,20 @@
+# FOOD KIOSK - PRIVATE BACKEND
+server {
+    listen @API_IP@:4011 ssl;
+    server_name food-api.internal;
+    ssl_certificate /etc/nginx/foodkiosk-tls/server.crt;
+    ssl_certificate_key /etc/nginx/foodkiosk-tls/server.key;
+
+    allow @WEB_IP@;
+    deny all;
+
+    location / {
+        proxy_pass http://127.0.0.1:4010;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}

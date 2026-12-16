@@ -56,6 +56,27 @@ curl -fsS http://127.0.0.1:4010/api/health
 
 The health JSON identifies `food-kiosk-api`. The default host binding is
 127.0.0.1:4010. Override `FOOD_API_PORT` in .env if that port is in use.
+### Private connection from the web EC2
+
+For the shared site's subpath deployment with Nginx on each EC2, keep Docker
+on 127.0.0.1:4010. Allow TCP 4011 on the API instance only from the private
+web host address. Run this once from `deploy/backend`, replacing both IPs.
+
+```bash
+bash setup-private-api.sh API_PRIVATE_IP WEB_PRIVATE_IP
+```
+
+The script checks Food health, creates a dedicated one-year TLS certificate,
+and configures a private Nginx listener restricted to the web host. It tests
+Nginx before reload. Run the printed command in the updated frontend checkout.
+Keep the key on the API host. Plan certificate replacement before the printed
+expiry date, including the trusted certificate on the web host. The scripts
+stop if existing Food configuration files differ. For rollback, remove the
+web site's Food API include first, then disable `foodkiosk-internal.conf`
+and run `sudo nginx -t && sudo systemctl reload nginx` on the respective hosts.
+
+### Dedicated hostname alternative
+
 Configure DNS and TLS for the Food API hostname. In that hostname's HTTPS
 Nginx server block, use this location with the chosen port:
 
@@ -72,6 +93,8 @@ location / {
 ```
 
 Check `sudo nginx -t` before reloading. Verify the public `/api/health`.
+
+### First account
 Create the first super admin once from `deploy/backend`. Substitute the
 owner's email. Enter a unique 6-72 character password twice at the hidden
 prompts. Use a long password for this privileged account. The helper uses
