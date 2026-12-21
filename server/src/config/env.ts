@@ -18,6 +18,7 @@ const envSchema = z.object({
   RATE_LIMIT_WINDOW_MS: z.coerce.number().default(15 * 60 * 1000),
   RATE_LIMIT_MAX: z.coerce.number().default(120),
   PAYMENTS_ENABLED: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
+  RAZORPAY_FLOW: z.enum(["direct_qr", "checkout_qr"]).default("direct_qr"),
   RAZORPAY_KEY_ID: z.string().optional(),
   RAZORPAY_KEY_SECRET: z.string().optional(),
   RAZORPAY_WEBHOOK_SECRET: z.string().optional(),

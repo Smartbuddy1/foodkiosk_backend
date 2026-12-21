@@ -58,8 +58,9 @@ export const webhook = asyncHandler(async (req, res) => {
       select: { paymentStatus: true },
     });
     if (checkout) {
-      if (!failed && checkout.paymentStatus === "PENDING") await settle(orderId, payment.id);
-    } else if (!payment.method || payment.method === "upi") {
+      if (!failed && (checkout.paymentStatus === "PENDING" || checkout.paymentStatus === "FAILED"))
+        await settle(orderId, payment.id);
+    } else if (env.RAZORPAY_FLOW === "direct_qr" && (!payment.method || payment.method === "upi")) {
       await handleQrPayment(payment.id, failed);
     }
   }

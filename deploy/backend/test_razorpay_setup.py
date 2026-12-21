@@ -135,6 +135,37 @@ class RuntimeEnvTests(unittest.TestCase):
             prompt.assert_not_called()
             network.assert_not_called()
 
+    def test_checkout_qr_uses_saved_secrets_and_only_reads_orders_and_payments(self):
+        self.save_repeated()
+        with patch.object(setup.http.client, "HTTPSConnection") as client:
+            response = client.return_value.getresponse.return_value
+            response.status = 200
+            self.run_action("enable", "--flow", "checkout_qr")
+            self.assertEqual([call.args for call in client.return_value.request.call_args_list],
+                             [("GET", "/v1/orders?count=1"), ("GET", "/v1/payments?count=1")])
+            response.read.assert_not_called()
+            self.assertEqual(setup.selected_flow(self.runtime.read_text()), "checkout_qr")
+            self.assertEqual(setup.read_field(self.runtime.read_text(), "PAYMENTS_ENABLED"), "true")
+            client.reset_mock()
+            self.run_action("enable")
+            self.assertEqual(client.return_value.request.call_args_list[0].args, ("GET", "/v1/orders?count=1"))
+        with patch.object(setup, "request", return_value={"entity": "collection", "items": []}):
+            self.run_action("enable", "--flow", "direct_qr")
+        self.assertEqual(setup.selected_flow(self.runtime.read_text()), "direct_qr")
+
+    def test_orders_refusal_and_wrong_deployed_mode_stop_rollout(self):
+        original = self.save_repeated()
+        with patch.object(setup.http.client, "HTTPSConnection") as client:
+            client.return_value.getresponse.return_value.status = 403
+            with self.assertRaisesRegex(setup.SetupError, "Orders API HTTP 403"):
+                self.run_action("enable", "--flow", "checkout_qr")
+            self.assertEqual(self.runtime.read_bytes(), original)
+        with patch.object(setup, "request", return_value={"ok": True, "service": "food-kiosk-api",
+                          "paymentsEnabled": True, "paymentMode": "live", "paymentFlow": "direct_qr"}) as request:
+            with self.assertRaisesRegex(setup.SetupError, "different payment flow"):
+                setup.verify(self.values, "checkout_qr")
+            request.assert_called_once()
+
     def test_failed_rotation_keeps_active_credentials(self):
         def rotate(command):
             path = Path(command[-1])

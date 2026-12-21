@@ -715,4 +715,98 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     assert.equal(history.history[0].status,"Version reported");
     assert.equal((await fetch(base+"/devices/"+paired.id,{method:"DELETE",headers})).status,409);
   });
+  await t.test("Desktop checkout QR only settles captured UPI for the paired device and exact server amount", async () => {
+    const { env } = await import("../dist/config/env.js");
+    const key = randomUUID();
+    const restaurant = await prisma.restaurant.create({
+      data: {
+        name: "Checkout kiosk",
+        kiosks: { create: { name: "Cashless", keyHash: createHash("sha256").update(key).digest("hex") } },
+        categories: { create: { name: "Food" } },
+      }, include: { categories: true },
+    });
+    const product = await prisma.menuItem.create({ data: {
+      name: "Cheese toast", price: 100, description: "", imageUrl: "/toast.jpg",
+      categoryId: restaurant.categories[0].id, restaurantId: restaurant.id,
+    }});
+    env.RAZORPAY_FLOW = "checkout_qr";
+    const input = { ...payload, items: [{ menuItemId: product.id, quantity: 1 }] };
+    const order = () => post("/payments/create", { ...input, checkoutQr: true, amount: 1 }, key);
+    const ticket = async () => (await post("/devices/heartbeat", {issue:null}, key)).ticket;
+    const state = (id, action = "qr-status") => post("/payments/" + action, { id }, key);
+    const capture = (id) => ({ ...payment, order_id: id, id: "pay_" + id });
+    let created = 0;
+    let list = [];
+    const forbidden = () => { throw Error("Direct QR must not be used"); };
+    razorpay.qrCode.create = razorpay.qrCode.fetchAllPayments = forbidden;
+    razorpay.orders.create = async (data) => {
+      assert.equal(data.partial_payment, false);
+      assert.equal(data.amount, 10500);
+      assert.equal(data.currency, "INR");
+      return { ...data, status: "created", id: "order_Food" + ++created };
+    };
+    razorpay.orders.fetchPayments = async () => ({ items: list });
+    assert.equal(await ticket(), null);
+    await post("/payments/create", input, key, 409);
+    const session = await order();
+    assert.equal(session.checkoutKeyId, env.RAZORPAY_KEY_ID);
+    assert.equal(session.imageUrl, undefined);
+    assert.equal(session.amount, 10500);
+    assert.ok(!JSON.stringify(session).includes(env.RAZORPAY_KEY_SECRET));
+    const { id } = session;
+    for (const route of ["qr-status", "qr-cancel"])
+      await post("/payments/" + route, { id }, b.key, 404);
+    const paid = capture(id);
+    list = [{...paid, captured:false, status:"authorized"}];
+    assert.equal((await state(id)).status, "pending");
+    for (const wrong of [{method:"card"},{currency:"USD"},{amount:1},{order_id:"order_other"},{captured:false}]) {
+      razorpay.payments.fetch = async () => ({...paid,...wrong});
+      await notify("payment.captured", paid, 409);
+    }
+    assert.equal(await ticket(), null);
+    const waiting = post("/payments/qr-status", {id,waitForCapture:true},key);
+    await new Promise(r => setTimeout(r,120));
+    razorpay.payments.fetch = async () => paid;
+    await Promise.all([notify("order.paid",paid,204,id), notify("payment.captured",paid)]);
+    const result = await waiting;
+    assert.equal(result.status, "paid");
+    assert.equal((await ticket()).id, result.order.id);
+    await post("/devices/printed/" + result.order.id, {}, key, 204);
+    await notify("payment.captured",paid);
+    assert.equal(await ticket(), null);
+
+    const next = await order();
+    list = [capture(next.id)];
+    const fallback = await state(next.id);
+    assert.equal(fallback.status, "paid");
+    await post("/devices/printed/" + fallback.order.id, {}, key, 204);
+    const abandoned = await order();
+    list = [{ ...capture(abandoned.id), captured: false, status: "created" }];
+    assert.equal((await state(abandoned.id, "qr-cancel")).status, "pending");
+    await prisma.order.update({
+      where: { razorpayOrderId: abandoned.id },
+      data: { qrExpiresAt: new Date(Date.now() - 20000) },
+    });
+    list[0].status = "authorized";
+    assert.equal((await state(abandoned.id)).status, "pending");
+    list[0].status = "created";
+    assert.equal((await state(abandoned.id)).status, "closed");
+    assert.equal(await ticket(), null);
+    const cancel = await order();
+    list = [];
+    assert.equal((await state(cancel.id,"qr-cancel")).status, "closed");
+    assert.equal(await ticket(), null);
+    const late = capture(cancel.id);
+    razorpay.payments.fetch = async () => late;
+    await notify("payment.captured", late);
+    assert.equal((await ticket()).id, (await state(cancel.id)).order.id);
+    const pending = await order();
+    const proof = { razorpay_order_id: pending.id, razorpay_payment_id: "pay_good",
+      razorpay_signature: createHmac("sha256",env.RAZORPAY_KEY_SECRET).update(pending.id + "|pay_good").digest("hex") };
+    await post("/payments/verify",{...proof,razorpay_signature:"bad"},key,400);
+    await post("/payments/verify",proof,b.key,404);
+    razorpay.payments.fetch = async () => ({...capture(pending.id),id:"pay_good"});
+    assert.equal((await post("/payments/verify",proof,key)).order.paymentStatus,"paid");
+    env.RAZORPAY_FLOW = "direct_qr";
+  });
 });

@@ -1,3 +1,4 @@
+import { env } from "../config/env.js";
 import { issueQr, checkQr, watchQr } from "../services/upiQr.js";
 import { Router } from "express";
 import { z } from "zod";
@@ -57,6 +58,8 @@ paymentsRouter.post(
       restaurantId: kiosk.restaurantId,
     });
     checkProducts(kiosk, input);
+    if (env.RAZORPAY_FLOW === "checkout_qr" && req.body.checkoutQr !== true)
+      throw new AppError(409, "Update the kiosk website for UPI Checkout.");
     const order = await createOrder(kiosk.restaurantId, input, {
       kioskId: kiosk.id,
       paymentStatus: "pending",
@@ -70,7 +73,7 @@ for (const path of ["/qr-status", "/qr-cancel"]) {
     asyncHandler(async (req, res) => {
       const { id, waitForCapture } = z
         .object({
-          id: z.string().max(100).regex(/^qr_[a-zA-Z0-9]+$/),
+          id: z.string().max(100).regex(/^(?:qr|order)_[a-zA-Z0-9]+$/),
           waitForCapture: z.boolean().optional(),
         })
         .parse(req.body);
@@ -97,6 +100,11 @@ export async function settle(orderId: string, paymentId: string) {
   const order = await prisma.order.findUniqueOrThrow({
     where: { razorpayOrderId: orderId },
   });
+  if (order.qrExpiresAt && !order.razorpayQrId) {
+    const result = await checkQr(orderId, { creditedPaymentId: paymentId });
+    if (result.status !== "paid") throw new AppError(409, "Awaiting UPI capture");
+    return result.order;
+  }
   const payment = await razorpay!.payments.fetch(paymentId);
   if (
     payment.order_id !== orderId ||

@@ -36,8 +36,9 @@ and QR reconciliation. Keep the production JWT, HTTPS and PostgreSQL settings.
 Publish the frontend's `build:demo` for browser-only simulated receipts.
 Check for `"paymentsEnabled":false` in the Food health response. To accept
 real payments later, run `python3 setup-razorpay.py edit` in `deploy/backend` to
-fill the three Razorpay fields in that same file. Run `python3 setup-razorpay.py enable`
-to validate and enable them, then follow the [API rollout and verification steps](deploy/backend/RAZORPAY.md).
+fill the three Razorpay fields in that same file. For a direct scan via desktop
+Standard Checkout, run `python3 setup-razorpay.py enable --flow checkout_qr`.
+For standalone QR Codes, use `--flow direct_qr`. Confirm API access, then follow the [API rollout and verification steps](deploy/backend/RAZORPAY.md).
 
 Add `DATABASE_URL` to `runtime.env`, including when upgrading from an older
 template. Substitute the private host and URL-encoded password:
@@ -112,8 +113,8 @@ bash create-super-admin.sh owner@example.com
 For the shared site, use the public webhook endpoint
 `https://aaryainnovtech.com/foodkiosk/api/payments/webhook`. The proxy forwards
 it to `/api/payments/webhook`. Select `payment.captured`, `payment.failed` and `order.paid` in Live mode.
-`qr_code.credited` is optional. Direct UPI captures use a verified payment-to-QR
-lookup and the kiosk continues checking the gateway while waiting. The Windows setup wizard accepts
+`qr_code.credited` is optional. UPI captures are matched to the Razorpay order or standalone QR
+on the server and the kiosk continues checking the gateway while waiting. The Windows setup wizard accepts
 the site URL and uses its API proxy when the API field is blank.
 
 ## Updates

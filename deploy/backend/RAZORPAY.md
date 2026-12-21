@@ -6,8 +6,24 @@ to that account. There is no automatic split or payout to individual restaurants
 
 ## 1. Prepare the merchant and webhook
 
-Confirm Live API access and UPI QR Codes for this merchant. Razorpay documents
-UPI QR as an on-demand feature in [Create a QR Code](https://razorpay.com/docs/api/qr-codes/create/).
+Choose one mode for the deployment. Both let customers scan directly from a
+UPI app. Neither sends the customer to a phone browser.
+
+- **checkout_qr** works through [Razorpay Orders](https://razorpay.com/docs/api/orders/)
+  and [Standard Checkout on desktop](https://razorpay.com/docs/payments/payment-methods/upi/upi-intent/).
+  Use this option when the standalone QR Codes API is unavailable. Confirm the
+  merchant can accept Live UPI in Checkout and is set to capture payments
+  automatically. Allow Razorpay Checkout to load on the paired Windows kiosk,
+  including `https://checkout.razorpay.com/v1/checkout.js`. Its payment window
+  requests [UPI QR only](https://razorpay.com/docs/payments/payment-gateway/web-integration/standard/configure-payment-methods/understand-configuration/).
+  Checkout receives the public Key ID and order details. Both secrets stay on the API host.
+- **direct_qr** is the default for existing deployments. It displays the QR
+  image from Razorpay's [standalone QR Codes API](https://razorpay.com/docs/api/qr-codes/create/).
+  The merchant must have access to that on-demand feature.
+
+If you already saved the three secrets, skip the editor and use the command
+under **Check saved values and enable** in step 2.
+
 In the Razorpay Dashboard, switch to **Live** and open **Account & Settings → Webhooks**.
 Use the following [webhook settings](https://razorpay.com/docs/webhooks/setup-edit-payments/).
 
@@ -21,13 +37,12 @@ Use the following [webhook settings](https://razorpay.com/docs/webhooks/setup-ed
 Select those three events. If the dashboard omits `qr_code.credited`, skip it.
 An existing subscription to that event can stay. The [payment events](https://razorpay.com/docs/webhooks/payments/)
 and [order event](https://razorpay.com/docs/webhooks/orders/) use the same URL.
-For a direct UPI payment the backend resolves the QR using the payment ID
-and checks the captured payment, amount and currency against the exact QR.
-A failed attempt can be retried while the QR is open. It cannot reverse a
-successful order. The existing kiosk poll covers delayed notifications.
-Live UPI QR access is still required to create the code.
+The backend checks the captured UPI payment against the exact order in
+`checkout_qr` or the exact standalone QR in `direct_qr`. It checks INR and
+the amount calculated on the server. A failed event cannot reverse a paid
+order. Kiosk polling covers delayed notifications.
 
-Prepare the new webhook secret now. If payments are disabled on the backend,
+Keep the existing webhook secret if already configured. If payments are disabled on the backend,
 wait until step 4 succeeds before enabling webhook delivery on the Dashboard.
 A disabled Food API returns HTTP 503. Keep the same secret in both places.
 
@@ -45,8 +60,21 @@ Check the current Food database backup and record the current Git commit first.
 Review [the kiosk rollout guide](KIOSK-1.2.md) and any pending migrations
 before restart. The API applies migrations automatically.
 Keep the database EC2, network routes and existing environment intact.
+If you need a fresh backup, run this on the **database EC2** as the Ubuntu
+operator. Confirm the archive is readable and retain the private file.
 
-### Edit the single backend environment
+```bash
+umask 077
+mkdir -p "$HOME/backups" &&
+backup="$HOME/backups/food_kiosk_$(date -u +%Y%m%d_%H%M%S).dump" &&
+sudo -u postgres pg_dump -Fc -d food_kiosk > "$backup" &&
+pg_restore -l "$backup" >/dev/null &&
+echo "Backup catalog verified at $backup"
+```
+
+Return to the **backend EC2** for all setup commands below.
+
+### Edit the single backend environment only if credentials are missing
 
 On the backend EC2, use the existing checkout and deployment user. From
 `deploy/backend` run the following in a private SSH session.
@@ -83,39 +111,47 @@ keep dollar signs literal. In nano press Ctrl+O, Enter, then Ctrl+X. Exit
 without saving to cancel. The tool backs up the old runtime privately,
 installs the edited file and removes the temporary copy. No separate
 Razorpay environment file is needed. If payments are already on and you
-edit a credential, the tool checks Live QR access before replacing the
+edit a credential, the tool checks the selected API access before replacing the
 active settings. A failed check leaves the active file intact.
 
 ### Check saved values and enable
 
+For the desktop UPI QR, run this in `deploy/backend` with the existing
+runtime file. Finish pending payments before changing modes.
+
 ```bash
-python3 setup-razorpay.py enable
+git pull --ff-only origin main &&
+python3 setup-razorpay.py enable --flow checkout_qr
 ```
 
-This reads the saved values without prompts. It checks for missing values
-and repeated pastes, checks Live QR read access, then writes the payment
-fields with `PAYMENTS_ENABLED=true` on success. On failure, the file remains
-as saved in the editor. Correct a value with `edit` or retry `enable` after
-merchant activation. Keep the current API running until the check passes.
+This reads the saved keys and checks Orders and Payments list access. It
+does not call the standalone QR API or create orders. Both checks must
+return HTTP 200 before it saves `PAYMENTS_ENABLED=true` and
+`RAZORPAY_FLOW=checkout_qr`. These settings take effect on API recreation.
+Keep kiosks idle until steps 3 and 4 are complete. Check an actual QR in
+step 5 because read access alone cannot confirm Live order creation or QR
+availability in Checkout.
 
+For the standalone QR API use `python3 setup-razorpay.py enable --flow direct_qr`.
+Omitting `--flow` keeps the saved mode, defaulting to `direct_qr` on older setups.
 If the tool reports a double paste, review the saved field privately.
 
 ```bash
-python3 setup-razorpay.py enable --review-paste
+python3 setup-razorpay.py enable --flow checkout_qr --review-paste
 ```
 
 For each exact repeat, compare the two lengths shown with the original
 credential from your secure records. Type `1` only if one copy matches the
 original, or `2` if the entire saved value is intentional. Press Enter to
 cancel if unsure. Never paste a secret into this choice prompt. The tool
-checks only the chosen values. It saves changes only after QR access passes.
+checks only the chosen values. It saves changes only after the selected access checks pass.
 The webhook secret must still match the value in the Razorpay Dashboard.
 
 The original `python3 setup-razorpay.py configure` remains available for
-hidden prompts. It verifies QR access before asking for the webhook secret
+hidden prompts. It verifies the saved mode's API access before asking for the webhook secret
 twice. Both methods use the same backend file.
 
-### Interpret a failed check
+### Interpret a failed standalone QR check
 
 A QR HTTP 400 can have several causes. The tool maps known error details to
 fixed messages and never prints a raw response. If the error mentions the
@@ -132,7 +168,7 @@ It reads only the Payments HTTP status and creates no payment or QR code.
   from the Food merchant account. Include the time, both HTTP statuses and
   `GET /v1/payments/qr_codes`. Ask them to confirm that Live UPI QR Codes are
   enabled for single-use, fixed-amount kiosk payments. After activation,
-  run `python3 setup-razorpay.py enable` again if you saved the values with `edit`.
+  run `python3 setup-razorpay.py enable --flow direct_qr` to use standalone QR.
 
 A failed access check leaves the runtime file unchanged. Do not restart the
 API until configuration is saved. Before rolling a lost key, identify every
@@ -140,12 +176,16 @@ application using that merchant so the transition can be coordinated.
 If an error persists, report only the diagnostic text. Never paste a key into
 a shell command, chat or screenshot.
 
-The enable command checks [QR read access](https://razorpay.com/docs/api/qr-codes/fetch-all/)
-without creating a QR or charge. It saves a private rollback copy under
+The enable command checks API access without creating a QR or charge. It saves a private rollback copy under
 `~/.local/state/food-kiosk/` and replaces only the three payment credentials
-and the `PAYMENTS_ENABLED` flag. Keep the backup outside the web root.
+and the payment mode and enable flags. Keep the backup outside the web root.
 
 ## 3. Update the frontend EC2
+
+For this activation, keep all kiosks idle while updating both hosts. Publish
+the new web build, then immediately update the API in step 4. API startup
+applies pending migrations including the 1.2 kiosk profiles. Keep ordering
+paused until both hosts and the paired kiosk have been verified.
 
 Use the regular build. It runs the real flow in the paired Windows agent and
 the simulated flow in a normal browser. The dedicated demo-only build blocks
@@ -176,7 +216,7 @@ sudo docker compose -f compose.yaml -f compose.nginx.yaml up -d --build --no-dep
 python3 setup-razorpay.py verify
 ```
 
-The verifier checks QR read access, the public API's Live mode and a signed
+The verifier checks the selected API access, the public API's Live mode and flow, and a signed
 non-payment probe routed through the public webhook. It sends no customer data
 and creates no order. This checks the secret and the proxy path. Razorpay
 Dashboard registration and a real capture still need an operator check.
@@ -192,8 +232,14 @@ Create or update the Live webhook from step 1. Verify the URL, events and secret
    profile on upgrade. Verify the agent version before restricting products.
 2. Verify the assigned restaurant, printer and menu. Review an order.
    The kiosk has no coupon, card, cash or simulated payment option. It should
-   display the exact INR amount and a single-use UPI QR lasting three minutes.
+   show the server's exact INR amount. In `checkout_qr`, expect a Razorpay
+   window on the kiosk. Check that it shows a scannable UPI QR and no
+   other payment methods. Stop if the QR is missing or an unexpected
+   customer form appears. Use Scan in a UPI app such as GPay or PhonePe.
 3. Cancel an unpaid QR. No paid order, kitchen ticket or receipt should appear.
+   The kiosk shows Checkout for up to three minutes. Dismissal or timeout
+   closes the local window. A bank may still complete an in-flight payment.
+   Reconcile any late capture against its original order before taking another payment.
 4. With operator approval, pay one low-value order on the physical kiosk.
    This transfers real money. Confirm the merchant and amount before paying.
    Look for the captured payment and a successful payment.captured delivery in

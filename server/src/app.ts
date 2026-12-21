@@ -47,6 +47,7 @@ export function createApp() {
       ok: true,
       service: "food-kiosk-api",
       paymentsEnabled: env.PAYMENTS_ENABLED,
+      paymentFlow: env.PAYMENTS_ENABLED ? env.RAZORPAY_FLOW : "disabled",
       paymentMode: !env.PAYMENTS_ENABLED ? "disabled"
         : env.RAZORPAY_KEY_ID?.startsWith("rzp_live_") ? "live" : "test",
       time: new Date().toISOString()

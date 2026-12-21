@@ -5,8 +5,10 @@ JWT_SECRET=
 # Optional private Redis connection, only when configured.
 # REDIS_URL=
 # Browser checkout stays simulated. Fill the next three credentials in this same file.
-# Run python3 setup-razorpay.py enable to check Live QR access before activation.
+# Select the payment flow with python3 setup-razorpay.py enable --flow checkout_qr or --flow direct_qr.
 PAYMENTS_ENABLED=false
+# checkout_qr uses Razorpay Standard Checkout on the kiosk, with UPI QR only.
+RAZORPAY_FLOW=direct_qr
 RAZORPAY_KEY_ID=
 RAZORPAY_KEY_SECRET=
 RAZORPAY_WEBHOOK_SECRET=

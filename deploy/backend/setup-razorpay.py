@@ -191,14 +191,39 @@ def validate_secret(name, value):
         raise SetupError(f"{name} must be one line without outer spaces, apostrophes or backslashes.")
 
 
-def check_key_pair(key, secret):
+def selected_flow(contents):
+    flow = read_field(contents, "RAZORPAY_FLOW")
+    if flow is None:
+        return "direct_qr"
+    if flow not in ("direct_qr", "checkout_qr"):
+        raise SetupError("RAZORPAY_FLOW must be direct_qr or checkout_qr.")
+    return flow
+
+
+def check_checkout_access(headers):
+    # Read status only. Never create a live order or print customer details.
+    for endpoint in ("orders", "payments"):
+        conn = http.client.HTTPSConnection("api.razorpay.com", timeout=12)
+        try:
+            conn.request("GET", f"/v1/{endpoint}?count=1", headers=headers)
+            status = conn.getresponse().status
+        finally:
+            conn.close()
+        if status != 200:
+            raise SetupError(f"Live {endpoint.title()} API HTTP {status}. Check merchant access. No changes saved.")
+    print("Orders and Payments API access OK. Confirm the desktop UPI QR on a paired kiosk.")
+
+
+def check_key_pair(key, secret, flow="direct_qr"):
     validate_live_id(key)
     validate_secret("RAZORPAY_KEY_SECRET", secret)
     if secret.startswith(("rzp_live_", "rzp_test_", "RAZORPAY_KEY_SECRET=", '"')) or "***" in secret:
         raise SetupError("Enter the original unmasked API Key Secret only. Omit quotes and field labels.")
     token = base64.b64encode((key + ":" + secret).encode()).decode()
-    reply = request("api.razorpay.com", "GET", QR_LIST + "?count=1",
-                    {"Authorization": "Basic " + token, "Accept": "application/json"})
+    headers = {"Authorization": "Basic " + token, "Accept": "application/json"}
+    if flow == "checkout_qr":
+        return check_checkout_access(headers)
+    reply = request("api.razorpay.com", "GET", QR_LIST + "?count=1", headers)
     if reply.get("entity") != "collection" or not isinstance(reply.get("items"), list):
         raise SetupError("Could not verify QR API read access.")
 
@@ -209,17 +234,20 @@ def check_webhook_secret(key, secret, webhook):
         raise SetupError("Use a separate webhook secret.")
 
 
-def check_credentials(values):
+def check_credentials(values, flow="direct_qr"):
     key, secret, webhook = (values.get(k) for k in KEYS)
     check_webhook_secret(key, secret, webhook)
-    check_key_pair(key, secret)
+    check_key_pair(key, secret, flow)
 
 
-def render(contents, values):
+def render(contents, values, flow=None):
     lines = contents.splitlines(keepends=True)
-    for name in FIELDS:
+    fields = {"PAYMENTS_ENABLED": "true", **{k: "'" + values[k] + "'" for k in KEYS}}
+    if flow is not None:
+        fields["RAZORPAY_FLOW"] = flow
+    for name, literal in fields.items():
         read_field(contents, name)
-        line = name + "=" + ("true" if name == "PAYMENTS_ENABLED" else "'" + values[name] + "'") + "\n"
+        line = name + "=" + literal + "\n"
         for i, current in enumerate(lines):
             if re.match(r"^[ \t]*(?:export[ \t]+)?" + name + r"[ \t]*=", current):
                 lines[i] = line
@@ -291,6 +319,7 @@ def edit_runtime(target, before, contents):
     for name in ("DATABASE_URL", "JWT_SECRET"):
         if not read_field(updated, name):
             raise SetupError("Missing " + name + ". The backend environment is unchanged.")
+    flow = selected_flow(updated)
     flag = read_field(updated, "PAYMENTS_ENABLED")
     keys = {k: read_field(updated, k) for k in KEYS}
     if flag not in ("true", "false"):
@@ -298,7 +327,7 @@ def edit_runtime(target, before, contents):
     if flag == "true":
         if read_field(contents, "PAYMENTS_ENABLED") != "true":
             raise SetupError("Keep PAYMENTS_ENABLED=false during setup. Run enable after saving the keys.")
-        if any(keys[k] != read_field(contents, k) for k in KEYS):
+        if flow != selected_flow(contents) or any(keys[k] != read_field(contents, k) for k in KEYS):
             # A later restart must never load unverified replacement keys in live mode.
             return enable_from_runtime(target, before, updated)
     install(target, before, edited)
@@ -321,7 +350,7 @@ def review_saved_paste(name, value):
     raise SetupError("Review cancelled. No changes saved.")
 
 
-def enable_from_runtime(target, before, contents, review_paste=False):
+def enable_from_runtime(target, before, contents, review_paste=False, flow=None):
     values = {name: read_field(contents, name) for name in KEYS}
     other_secrets = {read_field(contents, k) for k in ("DATABASE_URL", "JWT_SECRET", "REDIS_URL")}
     for name, value in values.items():
@@ -335,18 +364,21 @@ def enable_from_runtime(target, before, contents, review_paste=False):
             values[name] = review_saved_paste(name, value)
         if value in other_secrets or values[name] in other_secrets:
             raise SetupError(f"Use a separate Razorpay value for {name}.")
-    after = render(contents, values).encode()
-    print("Checking Live QR access with the saved backend credentials.")
-    check_credentials(values)
+    after = render(contents, values, flow).encode()
+    mode = flow or selected_flow(contents)
+    print(f"Checking Live API access for {mode} with the saved backend credentials.")
+    check_credentials(values, mode)
     install(target, before, after)
-    print("QR API read access passed. PAYMENTS_ENABLED=true saved. Recreate the API container, then run verify.")
+    print(f"PAYMENTS_ENABLED=true saved for {mode}. Recreate the API container, then run verify.")
 
 
-def verify(values):
+def verify(values, flow="direct_qr"):
     health = request(SITE, "GET", "/foodkiosk/api/health", {"Cache-Control": "no-cache"})
     if not (health.get("ok") and health.get("service") == "food-kiosk-api" and
             health.get("paymentsEnabled") is True and health.get("paymentMode") == "live"):
         raise SetupError("The public Food API has not reported live mode. Check deployment and proxy routing.")
+    if health.get("paymentFlow", "direct_qr") != flow:
+        raise SetupError("The public API is using a different payment flow. Check the backend deployment.")
     nonce = secrets.token_hex(16)
     body = json.dumps({"event": "food_kiosk.setup_check", "nonce": nonce}, separators=(",", ":")).encode()
     signature = hmac.new(values["RAZORPAY_WEBHOOK_SECRET"].encode(), body, "sha256").hexdigest()
@@ -362,7 +394,11 @@ def main():
                         help="edit the full backend env, enable from saved values, configure with hidden prompts, or verify")
     parser.add_argument("--review-paste", action="store_true",
                         help="with enable, review identical halves by length without displaying any secrets")
+    parser.add_argument("--flow", choices=["direct_qr", "checkout_qr"],
+                        help="with enable, use direct QR Codes or kiosk-side Standard Checkout UPI QR")
     args = parser.parse_args()
+    if args.flow and args.action != "enable":
+        parser.error("--flow is only available with enable")
     if args.review_paste and args.action != "enable":
         parser.error("--review-paste is only available with enable")
     os.umask(0o077)
@@ -375,27 +411,29 @@ def main():
     if args.action == "edit":
         return edit_runtime(target, before, contents)
     if args.action == "enable":
-        return enable_from_runtime(target, before, contents, review_paste=args.review_paste)
+        return enable_from_runtime(target, before, contents, review_paste=args.review_paste, flow=args.flow)
     if args.action == "verify":
         if read_field(contents, "PAYMENTS_ENABLED") != "true":
             raise SetupError("Payments are disabled in the runtime file.")
         values = {name: read_field(contents, name) for name in KEYS}
-        check_credentials(values)
-        verify(values)
-        print("PASS. QR API read access, live API mode and signed webhook route verified.")
+        flow = selected_flow(contents)
+        check_credentials(values, flow)
+        verify(values, flow)
+        print(f"PASS. {flow} API access, live API mode and signed webhook route verified.")
         print("Confirm actual event delivery with a controlled order on the paired kiosk.")
         return
     if not sys.stdin.isatty():
         raise SetupError("Use an interactive terminal. Do not put credentials in command arguments.")
     warnings.simplefilter("error", getpass.GetPassWarning)
-    print("One Live merchant account for every restaurant. No credentials go to Windows.")
+    flow = selected_flow(contents)
+    print("One Live merchant account for every restaurant. No secrets go to Windows.")
     print("Webhook URL https://" + SITE + WEBHOOK)
     print("Paste once per prompt and press Enter. Hidden input shows no characters or dots.")
     key = read_live_id()
     secret = read_secret("RAZORPAY_KEY_SECRET")
-    print("Checking Live QR access. On HTTP 400, 401, 403 or 404, also checking Payments API status.")
-    check_key_pair(key, secret)
-    print("QR API read access passed. Enter your separate webhook secret.")
+    print(f"Checking Live API access for {flow}.")
+    check_key_pair(key, secret, flow)
+    print("API read access passed. Enter your separate webhook secret.")
     webhook = read_secret("RAZORPAY_WEBHOOK_SECRET")
     check_webhook_secret(key, secret, webhook)
     if getpass.getpass("Repeat webhook secret (hidden) ") != webhook:

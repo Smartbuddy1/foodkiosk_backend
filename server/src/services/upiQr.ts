@@ -1,3 +1,5 @@
+import { env } from "../config/env.js";
+import { checkCheckoutQr, issueCheckoutQr } from "./checkoutQr.js";
 import { EventEmitter, once } from "node:events";
 import { prisma } from "../config/prisma.js";
 import { broadcastNewOrder } from "../config/socket.js";
@@ -17,7 +19,9 @@ export async function watchQr(id: string, kioskId: string, disconnect: AbortSign
   });
   try {
     const order = await prisma.order.findFirst({
-      where: { razorpayQrId: id, kioskId },
+      where: id.startsWith("order_")
+        ? { razorpayOrderId: id, kioskId, qrExpiresAt: { not: null }, razorpayQrId: null }
+        : { razorpayQrId: id, kioskId },
       select: { paymentStatus: true, qrExpiresAt: true },
     });
     if (!order) throw new AppError(404, "QR payment not found");
@@ -63,6 +67,7 @@ export async function issueQr(order: { id: number; total: number }) {
   try {
     if (amount < 100)
       throw new AppError(400, "UPI payment requires at least ₹1");
+    if (env.RAZORPAY_FLOW === "checkout_qr") return await issueCheckoutQr(order);
     const qr = await gateway().create({
       type: "upi_qr",
       name: "Food Kiosk",
@@ -129,6 +134,7 @@ type Options = {
   creditedPaymentId?: string;
 };
 export async function checkQr(id: string, options: Options = {}) {
+  if (id.startsWith("order_")) return checkCheckoutQr(id, options, () => qrChanges.emit(id));
   const order = await prisma.order.findUnique({ where: { razorpayQrId: id } });
   if (!order || (options.kioskId && order.kioskId !== options.kioskId))
     throw new AppError(404, "QR payment not found");
@@ -232,17 +238,30 @@ export function startQrReconciliation() {
       const expired = await prisma.order.findMany({
         where: {
           paymentStatus: "PENDING",
-          razorpayQrId: { not: null },
+          OR: [{ razorpayQrId: { not: null } }, { razorpayOrderId: { not: null } }],
           qrExpiresAt: { lte: new Date() },
         },
         orderBy: { qrExpiresAt: "asc" },
         take: 30,
-        select: { razorpayQrId: true },
+        select: { razorpayQrId: true, razorpayOrderId: true },
       });
       for (const row of expired)
-        await checkQr(row.razorpayQrId!).catch(() =>
+        await checkQr(row.razorpayQrId || row.razorpayOrderId!).catch(() =>
           console.warn("UPI confirmation will retry"),
         );
+      const recent = await prisma.order.findMany({
+        where: {
+          paymentStatus: "FAILED",
+          razorpayOrderId: { not: null },
+          razorpayQrId: null,
+          qrExpiresAt: { gt: new Date(Date.now() - 10 * 60000) },
+        },
+        orderBy: { qrExpiresAt: "desc" },
+        take: 30,
+        select: { razorpayOrderId: true },
+      });
+      for (const row of recent)
+        await checkQr(row.razorpayOrderId!).catch(() => console.warn("Checkout reconciliation will retry"));
     } catch {
       console.warn("UPI reconciliation unavailable");
     } finally {
