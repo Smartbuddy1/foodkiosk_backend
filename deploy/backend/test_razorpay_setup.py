@@ -42,6 +42,56 @@ class SetupTests(unittest.TestCase):
                 with self.assertRaises(setup.SetupError):
                     setup.install(file, before, b"refuse-overwrite")
 
+    def test_live_id_accepts_clipboard_formatting_and_preserves_case(self):
+        key = "rzp_live_Ab3dEf"
+        for pasted in [key, "  " + key + "\t", "\ufeff" + key + "\u200b",
+                       "Key ID: " + key, "RAZORPAY_KEY_ID='" + key + "'", '"' + key + '"']:
+            with patch.object(setup.getpass, "getpass", return_value=pasted), patch("builtins.print") as output:
+                self.assertEqual(setup.read_live_id(), key)
+                self.assertNotIn(key, str(output.call_args_list))
+
+    def test_invalid_id_retries_before_secrets_without_disclosing_input(self):
+        key, secret, webhook = self.values.values()
+        bad = ["", "rzp_test_example", "rzp_live_***", secret, "rzp_live_", "rzp_live_a b"]
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder) / "runtime.env"
+            file.write_bytes(self.original.encode())
+            with patch.object(setup, "runtime_path", return_value=file), \
+                 patch.object(setup.sys, "argv", ["setup-razorpay.py", "configure"]), \
+                 patch.object(setup.sys.stdin, "isatty", return_value=True), \
+                 patch.object(setup.getpass, "getpass", side_effect=bad + ["  " + key, secret, webhook, webhook]) as prompt, \
+                 patch.object(setup, "request", return_value={"entity": "collection", "items": []}) as network, \
+                 patch.object(setup, "install") as install, patch("builtins.print") as output:
+                setup.main()
+                labels = [call.args[0].split()[0] for call in prompt.call_args_list]
+                self.assertEqual(labels, ["RAZORPAY_KEY_ID"] * (len(bad)+1) + [*setup.KEYS[1:], "Repeat"])
+                messages = str(output.call_args_list)
+                for hint in ["No Key ID", "Test Key ID", "Masked", "Missing rzp_live_", "Only the prefix",
+                             "Unexpected characters", "Live Key ID format OK"]:
+                    self.assertIn(hint, messages)
+                for value in [secret, webhook, key, "rzp_test_example", "rzp_live_***", "rzp_live_a b"]:
+                    self.assertNotIn(value, messages)
+                network.assert_called_once()
+                install.assert_called_once_with(file, file.read_bytes(), setup.render(file.read_text(), self.values).encode())
+
+    def test_auth_error_identifies_gateway_without_exposing_keys(self):
+        with patch.object(setup.http.client, "HTTPSConnection") as client:
+            response = client.return_value.getresponse.return_value
+            response.status = 401
+            with self.assertRaisesRegex(setup.SetupError, "Razorpay returned HTTP 401") as exc:
+                setup.check_credentials(self.values)
+            for value in self.values.values():
+                self.assertNotIn(value, str(exc.exception))
+            response.read.assert_not_called()
+
+    def test_abort_on_bad_id_preserves_file_and_never_calls_gateway(self):
+        with patch.object(setup.getpass, "getpass", side_effect=["   ", KeyboardInterrupt]), \
+             patch.object(setup, "request") as network, patch.object(setup, "install") as install, \
+             patch("builtins.print"), self.assertRaises(KeyboardInterrupt):
+            setup.read_live_id()
+        network.assert_not_called()
+        install.assert_not_called()
+
     def test_invalid_credentials_never_go_to_network(self):
         with patch.object(setup, "request") as request:
             for fields in [{"RAZORPAY_KEY_ID": "rzp_test_notlive"}, {"RAZORPAY_KEY_SECRET": ""},

@@ -61,6 +61,15 @@ displayed path. Enter the Live key ID, Live key secret, then the same webhook
 secret twice. Input is hidden. Use a single-line webhook secret without
 apostrophes or backslashes. No keys are bundled.
 
+Copy one value per prompt. The first field takes the complete Key ID starting
+with `rzp_live_` from Live mode under [Account & Settings > API Keys](https://razorpay.com/docs/payments/dashboard/account-settings/api-keys/).
+The installer trims outer whitespace and matching quotes around the ID.
+If the ID is missing, masked or in Test mode, it asks for the ID again
+before reading any secrets. A format check does not authenticate the keys.
+Only the later QR API check confirms that the pair can read the merchant's QRs.
+If an error persists, report only the diagnostic text. Never paste a key into
+a shell command, chat or screenshot.
+
 The tool checks [QR read access](https://razorpay.com/docs/api/qr-codes/fetch-all/)
 without creating a QR or charge. It saves a private rollback copy under
 `~/.local/state/food-kiosk/` and replaces only the three payment credentials

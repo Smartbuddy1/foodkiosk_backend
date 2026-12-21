@@ -60,6 +60,8 @@ def request(host, method, path, headers, body=None):
     try:
         conn.request(method, path, body=body, headers=headers)
         response = conn.getresponse()
+        if host == "api.razorpay.com" and response.status == 401:
+            raise SetupError("Razorpay returned HTTP 401. Check the Live Key ID and its matching API Key Secret.")
         if not 200 <= response.status < 300:
             raise SetupError(f"{host} returned HTTP {response.status}. Check the keys, QR access and API rollout.")
         payload = json.loads(response.read(256 * 1024))
@@ -70,10 +72,42 @@ def request(host, method, path, headers, body=None):
         conn.close()
 
 
+def validate_live_id(key):
+    if not key:
+        raise SetupError("No Key ID received. Paste the Live Key ID at this prompt before pressing Enter.")
+    if key.lower().startswith("rzp_test_"):
+        raise SetupError("Test Key ID detected. Select Live mode in Dashboard > Account & Settings > API Keys.")
+    if any(marker in key for marker in ("*", "•", "…", "...")):
+        raise SetupError("Masked or truncated Key ID. Copy the full Live Key ID from API Keys.")
+    if not key.startswith("rzp_live_"):
+        raise SetupError("Missing rzp_live_ prefix. Copy the Key ID field, not a secret or Merchant ID.")
+    if key == "rzp_live_":
+        raise SetupError("Only the prefix was received. Paste the complete Live Key ID.")
+    if not re.fullmatch(r"rzp_live_[A-Za-z0-9_-]+", key):
+        raise SetupError("Unexpected characters in the Key ID. Copy one ID without spaces or other fields.")
+
+
+def read_live_id():
+    # Normalize only the outer clipboard formatting of the ID. Never echo the
+    # input, which may be a secret pasted into the wrong field.
+    while True:
+        raw = getpass.getpass("RAZORPAY_KEY_ID (hidden) ")
+        key = re.sub(r"^[\s\ufeff\u200b]+|[\s\ufeff\u200b]+$", "", raw)
+        key = re.sub(r"^(?:RAZORPAY_KEY_ID|KEY[ _]ID)\s*[:=]\s*", "", key, flags=re.I)
+        if len(key) >= 2 and key[0] in ("'", '"') and key[-1] == key[0]:
+            key = key[1:-1].strip()
+        try:
+            validate_live_id(key)
+        except SetupError as err:
+            print(str(err))
+            continue
+        print("Live Key ID format OK. Enter the matching API Key Secret next.")
+        return key
+
+
 def check_credentials(values):
     key, secret, webhook = (values.get(k) for k in KEYS)
-    if not key or not re.fullmatch(r"rzp_live_[a-zA-Z0-9]+", key):
-        raise SetupError("Use the Live key ID for the shared merchant.")
+    validate_live_id(key)
     for value in (secret, webhook):
         if not value or not value.isascii() or not value.isprintable() or value != value.strip() or "'" in value or "\\" in value:
             raise SetupError("Use nonempty single-line secrets without apostrophes or backslashes.")
@@ -170,7 +204,9 @@ def main():
     warnings.simplefilter("error", getpass.GetPassWarning)
     print("One Live merchant account for every restaurant. No credentials go to Windows.")
     print("Webhook URL https://" + SITE + WEBHOOK)
-    values = {name: getpass.getpass(name + " (hidden) ") for name in KEYS}
+    values = {KEYS[0]: read_live_id()}
+    for name in KEYS[1:]:
+        values[name] = getpass.getpass(name + " (hidden) ")
     if getpass.getpass("Repeat webhook secret (hidden) ") != values[KEYS[2]]:
         raise SetupError("Webhook secrets do not match.")
     after = render(contents, values)
