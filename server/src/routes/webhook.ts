@@ -8,6 +8,7 @@ import { settle } from "./payments.js";
 export const webhook = asyncHandler(async (req, res) => {
   if (!env.RAZORPAY_WEBHOOK_SECRET)
     throw new AppError(503, "Webhook not configured");
+  if (!Buffer.isBuffer(req.body)) throw new AppError(400, "Expected raw JSON");
   const sig = req.header("x-razorpay-signature") || "";
   const digest = crypto
     .createHmac("sha256", env.RAZORPAY_WEBHOOK_SECRET)
@@ -18,11 +19,22 @@ export const webhook = asyncHandler(async (req, res) => {
     !crypto.timingSafeEqual(digest, Buffer.from(sig, "hex"))
   )
     throw new AppError(401, "Invalid signature");
-  const event = JSON.parse(req.body.toString());
+  let event;
+  try {
+    event = JSON.parse(req.body.toString("utf8"));
+  } catch {
+    throw new AppError(400, "Invalid webhook JSON");
+  }
+  if (typeof event?.event !== "string") throw new AppError(400, "Missing webhook event");
+  // A signed configuration check never creates an order or contacts Razorpay.
+  if (event.event === "food_kiosk.setup_check") {
+    res.set("Cache-Control", "no-store").json({ verified: true, nonce: event.nonce });
+    return;
+  }
   if (event.event === "qr_code.credited") {
     const id = event.payload?.qr_code?.entity?.id;
     const payment = event.payload?.payment?.entity?.id;
-    if (typeof id !== "string" || typeof payment !== "string" || !payment)
+    if (typeof id !== "string" || !/^qr_[a-zA-Z0-9]+$/.test(id) || typeof payment !== "string" || !payment)
       throw new AppError(400, "Missing QR payment");
     if (
       await prisma.order.findUnique({
@@ -33,9 +45,10 @@ export const webhook = asyncHandler(async (req, res) => {
       await checkQr(id, { creditedPaymentId: payment });
   }
   if (event.event === "payment.captured") {
-    const p = event.payload.payment.entity;
+    const p = event.payload?.payment?.entity;
+    if (typeof p?.id !== "string" || !p.id) throw new AppError(400, "Missing payment");
     if (
-      p.order_id &&
+      typeof p.order_id === "string" && p.order_id &&
       (await prisma.order.findUnique({
         where: { razorpayOrderId: p.order_id },
         select: { id: true },

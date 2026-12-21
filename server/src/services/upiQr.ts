@@ -1,8 +1,34 @@
+import { EventEmitter, once } from "node:events";
 import { prisma } from "../config/prisma.js";
 import { broadcastNewOrder } from "../config/socket.js";
 import { AppError } from "../middleware/error.js";
 import { getOrder } from "./orderService.js";
 import { razorpay } from "./paymentService.js";
+
+// Subscribe before reading the order so a simultaneous webhook cannot be missed.
+// Only the owning device can read it. The DB and gateway remain authoritative
+// after a timeout, a restart or delivery to a different API process.
+const qrChanges = new EventEmitter();
+export async function watchQr(id: string, kioskId: string, disconnect: AbortSignal) {
+  const done = new AbortController();
+  const signal = AbortSignal.any([disconnect, done.signal, AbortSignal.timeout(4000)]);
+  const changed = once(qrChanges, id, { signal }).catch((error) => {
+    if (error.name !== "AbortError") throw error;
+  });
+  try {
+    const order = await prisma.order.findFirst({
+      where: { razorpayQrId: id, kioskId },
+      select: { paymentStatus: true, qrExpiresAt: true },
+    });
+    if (!order) throw new AppError(404, "QR payment not found");
+    if (order.paymentStatus === "PENDING" && order.qrExpiresAt && order.qrExpiresAt.getTime() > Date.now()) {
+      await changed;
+    }
+  } finally {
+    done.abort();
+  }
+  if (!disconnect.aborted) return checkQr(id, { kioskId });
+}
 
 function gateway() {
   if (!razorpay)
@@ -47,7 +73,7 @@ export async function issueQr(order: { id: number; total: number }) {
       notes: { food_order: String(order.id) },
     });
     if (
-      !qr.id ||
+      !/^qr_[A-Za-z0-9]+$/.test(qr.id) ||
       qr.type !== "upi_qr" ||
       qr.status !== "active" ||
       qr.usage !== "single_use" ||
@@ -106,10 +132,12 @@ export async function checkQr(id: string, options: Options = {}) {
     }
   }
   // The QR payments endpoint associates the capture with this exact QR even when order_id is null.
-  const { items } = await api.fetchAllPayments(id, { count: 100 });
+  const { items } = await api.fetchAllPayments(id, { count: 100 }).catch(() => {
+    throw new AppError(503, "UPI confirmation is temporarily unavailable");
+  });
   const payment = items.find(
     (p) =>
-      p.status === "captured" &&
+      !!p.id && p.status === "captured" &&
       p.captured === true &&
       p.method === "upi" &&
       p.currency === "INR" &&
@@ -143,7 +171,10 @@ export async function checkQr(id: string, options: Options = {}) {
     const result = await paid();
     if (result.order.paymentStatus !== "paid")
       throw new AppError(409, "Payment confirmation pending");
-    if (changed) broadcastNewOrder(result.order);
+    if (changed) {
+      qrChanges.emit(id);
+      broadcastNewOrder(result.order);
+    }
     return result;
   }
   if (options.creditedPaymentId)
@@ -155,6 +186,7 @@ export async function checkQr(id: string, options: Options = {}) {
     !items.some((p) => p.status === "captured" || p.status === "authorized")
   ) {
     await failAttempt(order.id);
+    qrChanges.emit(id);
     const latest = await prisma.order.findUniqueOrThrow({
       where: { id: order.id },
     });

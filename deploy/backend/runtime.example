@@ -2,7 +2,8 @@ DATABASE_URL=postgresql://food_kiosk_app:ENCODED_PASSWORD@DB_PRIVATE_HOST:5432/f
 CLIENT_URL=https://food.example.com
 CORS_ORIGIN=https://food.example.com
 JWT_SECRET=
-# Set to false for browser demo checkout with real staff login.
+# Browser checkout is always simulated. Set false to disable paired payments and webhooks.
+# See RAZORPAY.md for the protected backend-only Live setup.
 PAYMENTS_ENABLED=true
 RAZORPAY_KEY_ID=
 RAZORPAY_KEY_SECRET=

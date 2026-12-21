@@ -13,6 +13,7 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
   url.searchParams.set("schema", schema);
   Object.assign(process.env, {
     DATABASE_URL: url.href,
+    PAYMENTS_ENABLED: "true",
     JWT_SECRET: randomUUID(),
     RAZORPAY_KEY_ID: "test",
     RAZORPAY_KEY_SECRET: randomUUID(),
@@ -51,6 +52,19 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     assert.equal(r.status, code, route);
     return code === 204 ? null : r.json();
   }
+  await t.test("Setup probe requires a signature on the unchanged body and performs no payment", async () => {
+    const health = await (await fetch(base + "/health")).json();
+    assert.equal(health.paymentMode, "test");
+    const probe = { event: "food_kiosk.setup_check", nonce: randomUUID() };
+    const signature = createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET)
+      .update(JSON.stringify(probe)).digest("hex");
+    const headers = { "x-razorpay-signature": signature };
+    await post("/payments/webhook", { ...probe, nonce: "different" }, "", 401, headers);
+    assert.deepEqual(await post("/payments/webhook", probe, "", 200, headers),
+      { verified: true, nonce: probe.nonce });
+    await post("/payments/create", {}, "", 401);
+    assert.equal(await prisma.order.count(), 0);
+  });
   const devices = [];
   for (const name of ["Cafe A", "Cafe B"]) {
     const key = randomUUID();
@@ -147,19 +161,18 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
       const lunch = {
         ...payload,
         orderType: "takeaway",
-        promoCode: "lunch",
         items: [{ menuItemId: a.product.id, quantity: 2 }],
       };
       assert.deepEqual(await post("/payments/quote", lunch, a.key), {
         subtotal: 200,
         tax: 10,
-        discount: 20,
+        discount: 0,
         packagingCharge: 10,
-        total: 200,
+        total: 220,
       });
       await post(
         "/payments/quote",
-        { ...payload, promoCode: "lunch" },
+        { ...lunch, promoCode: "lunch" },
         a.key,
         400,
       );
@@ -167,7 +180,7 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
         "/payments/quote",
         { ...lunch, promoCode: "missing" },
         a.key,
-        404,
+        400,
       );
       await prisma.menuItem.update({
         where: { id: a.product.id },
@@ -188,10 +201,20 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
       } finally {
         razorpay.qrCode.create = issue;
       }
-      const attempt = await post("/payments/create", lunch, a.key);
+      await post("/payments/create", { ...lunch, promoCode: "LUNCH" }, a.key, 400);
+      assert.equal(await usage(), 0);
+      // A legacy reservation that existed before coupons were removed can still be cancelled.
+      const { createOrder } = await import("../dist/services/orderService.js");
+      const { issueQr } = await import("../dist/services/upiQr.js");
+      const { placeOrderSchema } = await import("../dist/validators/order.js");
+      const kiosk = await prisma.kiosk.findFirstOrThrow({ where: { restaurantId: a.product.restaurantId } });
+      const legacy = await createOrder(a.product.restaurantId,
+        placeOrderSchema.parse({ ...lunch, restaurantId: a.product.restaurantId, promoCode: "LUNCH" }),
+        { kioskId: kiosk.id });
+      const attempt = await issueQr(legacy);
       assert.equal(attempt.amount, 20000);
       assert.equal(await usage(), 1);
-      await post("/payments/create", lunch, a.key, 400);
+      await post("/payments/create", { ...lunch, promoCode: "LUNCH" }, a.key, 400);
       for (let i = 0; i < 2; i++)
         await post("/payments/qr-cancel", { id: attempt.id }, a.key);
       assert.equal(await usage(), 0);
@@ -228,6 +251,7 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
   const query = { id: checkout.id };
   const status = () => post("/payments/qr-status", query, a.key);
   await post("/payments/qr-status", query, b.key, 404);
+  await post("/payments/qr-status", { ...query, waitForCapture: true }, b.key, 404);
   await post("/payments/qr-cancel", query, b.key, 404);
   const payment = {
     id: "pay_fixture",
@@ -251,6 +275,22 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     (await post("/devices/heartbeat", { issue: null }, a.key)).ticket,
     null,
   );
+  await t.test("A missing webhook falls back to the QR payments API without treating authorization as capture", async () => {
+    items = [{ ...payment, captured: false, status: "authorized" }];
+    const reader = razorpay.qrCode.fetchAllPayments;
+    let lookups = 0;
+    razorpay.qrCode.fetchAllPayments = async (...args) => {
+      lookups++;
+      return reader(...args);
+    };
+    try {
+      const r = await post("/payments/qr-status", { ...query, waitForCapture: true }, a.key);
+      assert.equal(r.status, "pending");
+      assert.equal(lookups, 1);
+    } finally {
+      razorpay.qrCode.fetchAllPayments = reader;
+    }
+  });
   const event = {
     event: "qr_code.credited",
     payload: {
@@ -267,12 +307,27 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
   await post("/payments/webhook", event, "", 401, {
     "x-razorpay-signature": "bad",
   });
+  // A signed delivery alone cannot mark an unrelated, underpaid or unconfirmed transaction paid.
+  items = [{ ...payment, id: "pay_other" }];
+  await post("/payments/webhook", event, "", 503, { "x-razorpay-signature": webhookSignature });
+  items = [{ ...payment, amount: 1 }];
+  await post("/payments/webhook", event, "", 503, { "x-razorpay-signature": webhookSignature });
+  items = [];
+  assert.equal((await status()).status, "pending");
+  const watching = post("/payments/qr-status", { ...query, waitForCapture: true }, a.key);
+  await new Promise(resolve => setTimeout(resolve, 125));
   items = [payment];
   for (let attempt = 0; attempt < 2; attempt++)
     await post("/payments/webhook", event, "", 204, {
       "x-razorpay-signature": webhookSignature,
     });
+  const delivered = await Promise.race([
+    watching,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("Missed webhook notification")), 2500).unref()),
+  ]);
+  assert.equal(delivered.status, "paid");
   const { order } = await status();
+  assert.equal(delivered.order.id, order.id);
   assert.equal((await status()).order.id, order.id);
   assert.equal(order.paymentStatus, "paid");
   assert.equal(

@@ -1,4 +1,4 @@
-import { issueQr, checkQr } from "../services/upiQr.js";
+import { issueQr, checkQr, watchQr } from "../services/upiQr.js";
 import { Router } from "express";
 import { z } from "zod";
 import { device } from "./devices.js";
@@ -14,12 +14,14 @@ import { placeOrderSchema } from "../validators/order.js";
 import { broadcastNewOrder } from "../config/socket.js";
 import { paymentRateLimiter } from "../middleware/rateLimit.js";
 
+// Reject codes from stale clients before calculating a price or creating an order.
+const kioskOrder = placeOrderSchema.extend({ promoCode: z.never().optional() });
 export const paymentsRouter = Router();
 paymentsRouter.post(
   "/quote",
   asyncHandler(async (req, res) => {
     const kiosk = await device(req);
-    const input = placeOrderSchema.parse({
+    const input = kioskOrder.parse({
       ...req.body,
       restaurantId: kiosk.restaurantId,
     });
@@ -45,7 +47,7 @@ paymentsRouter.post(
       throw new AppError(409, kiosk.issue || "Kiosk offline");
     if (!razorpay)
       throw new AppError(503, "Configure Razorpay to accept payments");
-    const input = placeOrderSchema.parse({
+    const input = kioskOrder.parse({
       ...req.body,
       restaurantId: kiosk.restaurantId,
     });
@@ -53,17 +55,27 @@ paymentsRouter.post(
       kioskId: kiosk.id,
       paymentStatus: "pending",
     });
-    res.json(await issueQr(order));
+    res.set("Cache-Control", "no-store").json(await issueQr(order));
   }),
 );
 for (const path of ["/qr-status", "/qr-cancel"]) {
   paymentsRouter.post(
     path,
     asyncHandler(async (req, res) => {
-      const { id } = z
-        .object({ id: z.string().regex(/^qr_[a-zA-Z0-9]+$/) })
+      const { id, waitForCapture } = z
+        .object({
+          id: z.string().max(100).regex(/^qr_[a-zA-Z0-9]+$/),
+          waitForCapture: z.boolean().optional(),
+        })
         .parse(req.body);
       res.set("Cache-Control", "no-store");
+      if (path === "/qr-status" && waitForCapture) {
+        const disconnect = new AbortController();
+        res.once("close", () => disconnect.abort());
+        const result = await watchQr(id, res.locals.payingKiosk.id, disconnect.signal);
+        if (result && !res.destroyed) res.json(result);
+        return;
+      }
       res.json(
         await checkQr(id, {
           kioskId: res.locals.payingKiosk.id,

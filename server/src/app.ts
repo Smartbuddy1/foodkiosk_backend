@@ -43,10 +43,12 @@ export function createApp() {
 
   app.get("/api/health", asyncHandler(async (_req, res) => {
     await prisma.$queryRaw`SELECT 1`;
-    res.json({
+    res.set("Cache-Control", "no-store").json({
       ok: true,
       service: "food-kiosk-api",
       paymentsEnabled: env.PAYMENTS_ENABLED,
+      paymentMode: !env.PAYMENTS_ENABLED ? "disabled"
+        : env.RAZORPAY_KEY_ID?.startsWith("rzp_live_") ? "live" : "test",
       time: new Date().toISOString()
     });
   }));

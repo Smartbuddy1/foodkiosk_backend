@@ -3,6 +3,9 @@
 Express, Socket.IO and Prisma run on the API EC2. Connect the API to its own PostgreSQL database on the database host. The web
 application deploys from `Smartbuddy1/foodkiosk_frontend`.
 
+For the installed Windows kiosk, follow the [Razorpay setup and webhook checks](deploy/backend/RAZORPAY.md).
+The browser demo never uses a merchant key. All paired restaurants share the configured merchant.
+
 ## First deploy on the backend EC2
 
 Use Docker with Compose v2. These commands run the API behind existing Nginx:
@@ -104,10 +107,11 @@ the Nginx Compose deployment and requires noninteractive sudo access to Docker.
 bash create-super-admin.sh owner@example.com
 ```
 
-Set up Razorpay QR Codes and the HTTPS `/api/payments/webhook` callback with
-the matching webhook secret. Use `qr_code.credited` and retain
-`payment.captured` for existing checkouts. Set the Windows device's
-`KIOSK_API_URL` to the Food API origin plus `/api`.
+For the shared site, use the public webhook endpoint
+`https://aaryainnovtech.com/foodkiosk/api/payments/webhook`. The proxy forwards
+it to `/api/payments/webhook`. Subscribe to `qr_code.credited` and retain
+`payment.captured` for existing checkouts. The Windows setup wizard accepts
+the site URL and uses its API proxy when the API field is blank.
 
 ## Updates
 
