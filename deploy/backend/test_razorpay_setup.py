@@ -6,7 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location("setup", Path(__file__).with_name("setup-razorpay.py"))
 setup = importlib.util.module_from_spec(spec)
@@ -73,6 +73,52 @@ class SetupTests(unittest.TestCase):
                     self.assertNotIn(value, messages)
                 network.assert_called_once()
                 install.assert_called_once_with(file, file.read_bytes(), setup.render(file.read_text(), self.values).encode())
+
+    def test_qr_denied_checks_only_payments_status_before_webhook_or_save(self):
+        for qr, payments, hint in [(401, 200, "Payments API OK"), (403, 200, "Payments API OK"),
+                                    (401, 401, "401 on both"), (401, 403, "Payments API HTTP 403")]:
+            with self.subTest(qr=qr, payments=payments), tempfile.TemporaryDirectory() as folder:
+                file = Path(folder) / "runtime.env"
+                file.write_bytes(self.original.encode())
+                key, secret, _ = self.values.values()
+                with patch.object(setup, "runtime_path", return_value=file), \
+                     patch.object(setup.sys, "argv", ["setup-razorpay.py", "configure"]), \
+                     patch.object(setup.sys.stdin, "isatty", return_value=True), \
+                     patch.object(setup.getpass, "getpass", side_effect=[key, secret]) as prompt, \
+                     patch.object(setup.http.client, "HTTPSConnection") as client, \
+                     patch.object(setup, "install") as install, patch("builtins.print") as output:
+                    first, second = Mock(status=qr), Mock(status=payments)
+                    conn = client.return_value
+                    conn.getresponse.side_effect = [first, second]
+                    with self.assertRaisesRegex(setup.SetupError, hint) as exc:
+                        setup.main()
+                    self.assertEqual(prompt.call_count, 2)
+                    install.assert_not_called()
+                    self.assertEqual(file.read_bytes(), self.original.encode())
+                    self.assertEqual([c.args for c in client.call_args_list], [("api.razorpay.com",)] * 2)
+                    requests = conn.request.call_args_list
+                    self.assertEqual([c.args for c in requests], [
+                        ("GET", "/v1/payments/qr_codes?count=1"), ("GET", "/v1/payments?count=1")])
+                    self.assertEqual(requests[0].kwargs["headers"], requests[1].kwargs["headers"])
+                    first.read.assert_not_called()
+                    second.read.assert_not_called()
+                    for value in (key, secret, requests[0].kwargs["headers"]["Authorization"]):
+                        self.assertNotIn(value, str(exc.exception) + str(output.call_args_list))
+
+    def test_obvious_secret_paste_errors_rejected_locally(self):
+        with patch.object(setup, "request") as network:
+            key = self.values["RAZORPAY_KEY_ID"]
+            for secret in (key, 'RAZORPAY_KEY_SECRET=example', '"example"', '***', ' example '):
+                with self.assertRaises(setup.SetupError):
+                    setup.check_key_pair(key, secret)
+            network.assert_not_called()
+
+    def test_qr_failure_and_payments_timeout_never_save(self):
+        with patch.object(setup.http.client, "HTTPSConnection") as client:
+            client.return_value.getresponse.side_effect = [Mock(status=401), TimeoutError()]
+            with self.assertRaisesRegex(setup.SetupError, "Payments API check unavailable"):
+                setup.check_credentials(self.values)
+            self.assertEqual(client.return_value.close.call_count, 2)
 
     def test_auth_error_identifies_gateway_without_exposing_keys(self):
         with patch.object(setup.http.client, "HTTPSConnection") as client:

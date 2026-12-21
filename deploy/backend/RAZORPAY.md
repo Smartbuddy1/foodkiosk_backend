@@ -66,7 +66,21 @@ with `rzp_live_` from Live mode under [Account & Settings > API Keys](https://ra
 The installer trims outer whitespace and matching quotes around the ID.
 If the ID is missing, masked or in Test mode, it asks for the ID again
 before reading any secrets. A format check does not authenticate the keys.
-Only the later QR API check confirms that the pair can read the merchant's QRs.
+The tool checks QR read access immediately after the API Key Secret prompt.
+Only on success does it ask for the webhook secret. If Razorpay denies QR
+access with HTTP 401 or 403, the same pair is checked once against the
+[Payments API](https://razorpay.com/docs/api/payments/fetch-all-payments/).
+Only the HTTP status is used. No payment body is read and no charge is created.
+
+- Both APIs return 401. Confirm that the Live ID and API secret belong to
+  the same active pair. Check merchant access restrictions if the pair is correct.
+- Payments API OK, QR denied. Ask Razorpay to check Live UPI QR permissions.
+
+Use the separate webhook secret only at the webhook prompts.
+
+A failed access check leaves the runtime file unchanged. Do not restart the
+API until configuration is saved. Before rolling a lost key, identify every
+application using that merchant so the transition can be coordinated.
 If an error persists, report only the diagnostic text. Never paste a key into
 a shell command, chat or screenshot.
 
