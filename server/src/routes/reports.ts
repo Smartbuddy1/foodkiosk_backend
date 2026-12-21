@@ -5,7 +5,7 @@ import { prisma } from "../config/prisma.js";
 import { authorize } from "../middleware/auth.js";
 import { AppError } from "../middleware/error.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
-import { dayMs, startOfIndiaDay } from "../utils/indiaTime.js";
+import { dayMs, indiaDay, startOfIndiaDay } from "../utils/indiaTime.js";
 
 const filters = z.object({
   from: z.string().date(),
@@ -104,6 +104,7 @@ reportsRouter.get(
           );
         return {
           summary,
+          asOf: indiaDay(new Date()),
           interval:period==="YYYY-MM"?"month":"day",
           trend: await series(
             sql`to_char(${indiaTimestamp},${period})`,

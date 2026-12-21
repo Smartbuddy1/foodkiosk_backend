@@ -13,8 +13,8 @@ export async function getAnalyticsSummary(restaurantId: string,kioskId?:string):
   const startToday = startOfIndiaDay(indiaDay(now));
   const thirtyDaysAgo = new Date(startToday.getTime() - 29 * dayMs);
 
-  const todaysOrders = (await listOrders({ kioskId,restaurantId, dateFrom: startToday })).filter(o=>o.paymentStatus==="paid");
-  const recentOrders = (await listOrders({ kioskId,restaurantId, dateFrom: thirtyDaysAgo })).filter(o=>o.paymentStatus==="paid");
+  const recentOrders = (await listOrders({ kioskId, restaurantId, dateFrom: thirtyDaysAgo, dateTo: now })).filter(o => o.paymentStatus === "paid");
+  const todaysOrders = recentOrders.filter(o => new Date(o.createdAt) >= startToday);
   const activeOrders = await listOrders({ kioskId,restaurantId, activeOnly: true });
 
   const revenue = todaysOrders.reduce((sum, order) => sum + order.total, 0);
@@ -64,6 +64,7 @@ export async function getAnalyticsSummary(restaurantId: string,kioskId?:string):
   }
 
   return {
+    asOf: indiaDay(now),
     totalOrders: todaysOrders.length,
     revenue,
     averageOrderValue: todaysOrders.length ? revenue / todaysOrders.length : 0,

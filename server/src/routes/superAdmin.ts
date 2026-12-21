@@ -53,11 +53,12 @@ superAdminRouter.get(
       _count: true,
       _sum: { total: true },
     });
+    const now = new Date();
     const since = new Date(
-      startOfIndiaDay(indiaDay(new Date())).getTime() - 6 * dayMs,
+      startOfIndiaDay(indiaDay(now)).getTime() - 6 * dayMs,
     );
     const recent = await prisma.order.findMany({
-      where: { paymentStatus: "PAID", createdAt: { gte: since } },
+      where: { paymentStatus: "PAID", createdAt: { gte: since, lte: now } },
       select: { createdAt: true, total: true },
     });
     const daily = new Map<string, number>();
@@ -69,6 +70,7 @@ superAdminRouter.get(
     }
     res.json({
       restaurants,
+      asOf: indiaDay(now),
       trend: Array.from(daily, ([date, revenue]) => ({ date, revenue })),
       paidCount: paid._count,
       revenue: Number(paid._sum.total || 0),

@@ -138,6 +138,7 @@ export type OrderDto = {
 };
 
 export type AnalyticsSummaryDto = {
+  asOf?: string;
   totalOrders: number;
   revenue: number;
   averageOrderValue: number;

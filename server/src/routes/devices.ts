@@ -53,17 +53,20 @@ devicesRouter.get(
         restaurant: { select: { name: true, isActive: true } },
       },
     });
+    const offlineBefore = Date.now() - 30_000;
     res.json({
       devices: devices.map((k) => ({
         ...k,
         status:
           !k.enabled || !k.restaurant.isActive || k.project?.isActive === false
             ? "Disabled"
-            : !k.lastSeen || Date.now() - k.lastSeen.getTime() > 30000
-              ? "Offline"
-              : k.issue
+            : !k.lastSeen
+              ? "No check-in"
+              : k.lastSeen.getTime() < offlineBefore || k.issue === "Internet offline"
                 ? "Offline"
-                : "Online",
+                : k.issue === "Printer issue"
+                  ? "Printer issue"
+                  : "Online",
       })),
     });
   }),

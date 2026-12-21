@@ -426,6 +426,29 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     assert.equal(new Set(orders.map(o => o.tokenNumber)).size, pending.length);
   });
 
+  await t.test("Kiosk health distinguishes disabled, missing check-in, offline and printer faults", async () => {
+    const id = daily.kiosks[0].id;
+    const status = async () => {
+      const response = await fetch(base + "/devices", {
+        headers: { Authorization: "Bearer " + tokens[0] },
+      });
+      assert.equal(response.status, 200);
+      return (await response.json()).devices.find(d => d.id === id).status;
+    };
+    const set = data => prisma.kiosk.update({ where: { id }, data });
+    await set({ lastSeen: null });
+    assert.equal(await status(), "No check-in");
+    await post("/devices/heartbeat", { issue: "Printer issue" }, a.key);
+    assert.equal(await status(), "Printer issue");
+    await set({ lastSeen: new Date(Date.now() - 61000) });
+    assert.equal(await status(), "Offline");
+    await set({ enabled: false });
+    assert.equal(await status(), "Disabled");
+    await set({ enabled: true });
+    await post("/devices/heartbeat", { issue: null }, a.key);
+    assert.equal(await status(), "Online");
+  });
+
   await t.test("Report and analytics agree on IST boundaries, kiosk IDs and paid amounts", async () => {
     const restaurantId = a.product.restaurantId;
     const kiosk = daily.kiosks[0];
