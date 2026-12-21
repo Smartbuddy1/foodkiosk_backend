@@ -16,6 +16,10 @@ import { paymentRateLimiter } from "../middleware/rateLimit.js";
 
 // Reject codes from stale clients before calculating a price or creating an order.
 const kioskOrder = placeOrderSchema.extend({ promoCode: z.never().optional() });
+function checkProducts(kiosk: Awaited<ReturnType<typeof device>>, input: z.infer<typeof kioskOrder>) {
+  if (!kiosk.allProducts && input.items.some(item => !kiosk.productIds.includes(item.menuItemId)))
+    throw new AppError(409,"An item is no longer on this kiosk's menu. Please review your cart.");
+}
 export const paymentsRouter = Router();
 paymentsRouter.post(
   "/quote",
@@ -25,6 +29,7 @@ paymentsRouter.post(
       ...req.body,
       restaurantId: kiosk.restaurantId,
     });
+    checkProducts(kiosk, input);
     res.json(await quoteOrder(input));
   }),
 );
@@ -51,6 +56,7 @@ paymentsRouter.post(
       ...req.body,
       restaurantId: kiosk.restaurantId,
     });
+    checkProducts(kiosk, input);
     const order = await createOrder(kiosk.restaurantId, input, {
       kioskId: kiosk.id,
       paymentStatus: "pending",

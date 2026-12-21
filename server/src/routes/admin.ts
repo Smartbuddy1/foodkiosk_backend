@@ -393,16 +393,19 @@ adminRouter.get(
   })
 );
 
+async function shopSettings(restaurantId:string) {
+  const shop=await prisma.restaurant.findUniqueOrThrow({where:{id:restaurantId},select:{name:true,sessionSeconds:true}});
+  return {restaurantId,restaurantName:shop.name,kioskIdleTimeoutSeconds:shop.sessionSeconds};
+}
+
 adminRouter.get(
   "/settings",
   authorize(...ADMIN_ROLES),
   asyncHandler(async (req, res) => {
     res.json({
       settings: {
-        restaurantId: req.user!.restaurantId!,
-        restaurantName: (await prisma.restaurant.findUniqueOrThrow({where:{id:req.user!.restaurantId!}})).name,
+        ...await shopSettings(req.user!.restaurantId!),
         gstNumber: env.RESTAURANT_GST_NUMBER,
-        kioskIdleTimeoutSeconds: env.KIOSK_IDLE_TIMEOUT_SECONDS,
         cashPaymentEnabled: false,
         printer: {
           enabled: env.PRINTER_ENABLED,

@@ -55,6 +55,11 @@ model Restaurant {
   isActive  Boolean     @default(true) @map("is_active")
   createdAt DateTime    @default(now()) @map("created_at")
 
+  idleMediaMode String @default("none") @map("idle_media_mode")
+  idleImageUrls String[] @default([]) @map("idle_image_urls")
+  idleVideoUrl String? @map("idle_video_url")
+  idleTimeoutSeconds Int @default(60) @map("idle_timeout_seconds")
+  sessionSeconds Int @default(60) @map("session_seconds")
   kioskHeading String? @map("kiosk_heading")
   kioskDescription String? @map("kiosk_description")
   projects Project[]
@@ -243,7 +248,19 @@ model Project {
   @@map("projects")
 }
 
+model DisplayImage {
+  id String @id @default(uuid())
+  webp Bytes
+  createdAt DateTime @default(now()) @map("created_at")
+  @@map("display_images")
+}
+
 model Kiosk {
+  kioskCode String? @unique @map("kiosk_code")
+  setupHash String? @map("setup_hash")
+  setupExpires DateTime? @map("setup_expires")
+  allProducts Boolean @default(true) @map("all_products")
+  productIds Int[] @default([]) @map("product_ids")
   number Int @unique @default(autoincrement())
   branch String?
   projectId String? @map("project_id")

@@ -43,13 +43,13 @@ reportsRouter.get(
       throw new AppError(400, "Select a period of 1 to 366 days");
     const kiosks = await prisma.kiosk.findMany({
       where: { restaurantId: client },
-      select: { id: true, number:true, restaurantId:true, name: true, restaurant: { select: { name: true } } },
+      select: { id: true, number:true, kioskCode:true, restaurantId:true, name: true, restaurant: { select: { name: true } } },
       orderBy: { name: "asc" },
     });
     if (f.kioskId && !kiosks.some((k) => k.id === f.kioskId))
       throw new AppError(403, "Unknown kiosk for this client");
     // Match the public kiosk identifier shown by the dashboard and reports.
-    const machine = sql`'KIOSK-' || CASE WHEN k.number < 10 THEN '0' ELSE '' END || k.number::text`;
+    const machine = sql`coalesce(k.kiosk_code, 'KIOSK-' || CASE WHEN k.number < 10 THEN '0' ELSE '' END || k.number::text)`;
     const match = f.q
       ? sql` AND (strpos(lower(coalesce(o.razorpay_payment_id,'')||' '||coalesce(o.razorpay_qr_id,'')||' '||coalesce(o.razorpay_order_id,'')||' '||r.name||' '||coalesce(k.name,'')), lower(${f.q}))>0
     OR upper(${f.q})=${machine}
@@ -75,7 +75,7 @@ reportsRouter.get(
     ${gross} AS "Gross" ${items} GROUP BY t.client,m.id,c.name ORDER BY "Quantity" DESC,m.id`;
     const indiaTimestamp = sql`(o.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')`;
     const log = sql`SELECT to_char(${indiaTimestamp},'YYYY-MM-DD HH24:MI:SS') AS "IST",
-    r.name AS "Client",coalesce(k.name,'Unassigned') AS "Kiosk",k.number AS "Machine",o.token_number AS "Token",
+    r.name AS "Client",coalesce(k.name,'Unassigned') AS "Kiosk",${machine} AS "Machine",o.token_number AS "Token",
     coalesce(o.razorpay_qr_id,o.razorpay_order_id) AS "GatewayReference",o.razorpay_payment_id AS "Payment",o.payment_method AS "Method",
     o.payment_status AS "State",round(o.subtotal,2)::float8 AS "Subtotal",round(o.discount,2)::float8 AS "Discount",round(o.tax,2)::float8 AS "Tax",
     round(o.packaging_charge,2)::float8 AS "Packaging",round(o.total,2)::float8 AS "Total",

@@ -15,11 +15,13 @@ import { asyncHandler } from "../utils/asyncHandler.js";
 
 export const superAdminRouter = Router();
 
+import { displayFields } from "./profiles.js";
+
 const restaurantSchema = z.object({
   name: z.string().trim().min(2).max(100),
   kioskHeading: z.string().trim().max(80).optional(),
   kioskDescription: z.string().trim().max(240).optional(),
-  logoUrl: z.string().url().optional().nullable(),
+  ...displayFields,
   isActive: z.boolean().default(true),
 });
 

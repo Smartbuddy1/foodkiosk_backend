@@ -545,6 +545,67 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     assert.equal((await query("analytics","")).fleet.length,2);
     assert.equal((await query("transactions","&q=kiosk-"+String(kiosk.number).padStart(2,"0"))).count,2);
   });
+  await t.test("One-use activation, client branding, assigned menu and checkout isolation", async()=>{
+    const headers={Authorization:"Bearer "+tokens[2]};
+    const restaurantId=a.product.restaurantId;
+    const project=await post("/super-admin/projects",{restaurantId,name:"Station"},"",201,headers);
+    const input={restaurantId,projectId:project.id,name:"Express",kioskCode:"desk-12",pairByCode:true,
+      allProducts:false,productIds:[a.product.id]};
+    const scoped=async (path,method,body,index,expected)=>{
+      const r=await fetch(base+path,{method,headers:{Authorization:"Bearer "+tokens[index],"Content-Type":"application/json"},body:JSON.stringify(body)});
+      assert.equal(r.status,expected,path);
+      return expected===204 ? null : r.json();
+    };
+    await post("/devices",{...input,productIds:[b.product.id]},"",400,headers);
+    const setup=await post("/devices",input,"",201,headers);
+    const {kioskCode,passcode,id}=setup;
+    assert.equal(kioskCode,"DESK-12");
+    assert.ok(!setup.key && !setup.setupHash);
+    await post("/devices/pair",{kioskCode,passcode:"0000000000"},"",403);
+    const {key}=await post("/devices/pair",{kioskCode,passcode},"");
+    assert.match(key,/^[a-f0-9]{64}$/);
+    await post("/devices/pair",{kioskCode,passcode},"",403);
+    const heartbeat=await post("/devices/heartbeat",{issue:null},key);
+    assert.equal(heartbeat.kioskId,id);
+    const listed=await scoped("/devices","GET",undefined,0,200);
+    assert.ok(!JSON.stringify(listed).includes(passcode));
+    assert.ok(!JSON.stringify(listed).includes("setupHash"));
+    const path="/devices/"+id;
+    await scoped(path,"PATCH",{name:"Other restaurant"},1,403);
+    await scoped(path,"PATCH",{enabled:false},0,403);
+    await scoped(path,"PATCH",{name:"Pickup",allProducts:false,productIds:[]},0,204);
+    const display={name:"Test shop",kioskHeading:"Counter",kioskDescription:"Order here",logoUrl:"https://example.org/logo.webp",idleMediaMode:"images",
+      idleImageUrls:["https://example.org/special.webp"],sessionSeconds:90,idleTimeoutSeconds:15};
+    await scoped("/devices/display","PUT",{...display,logoUrl:"javascript:invalid"},0,400);
+    await scoped("/devices/display","PUT",{...display,idleVideoUrl:"malformed"},0,400);
+    await scoped("/devices/display","PUT",{...display,sessionSeconds:2},0,400);
+    const image="data:image/webp;base64,UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA";
+    const uploaded=await scoped("/devices/images","POST",{image},0,201);
+    const img=await fetch(base+uploaded.url);
+    assert.equal(img.headers.get("content-type"),"image/webp");
+    assert.equal(Buffer.from(await img.arrayBuffer()).toString("base64"),image.split(",")[1]);
+    display.logoUrl=uploaded.url;
+    await scoped("/devices/display","PUT",display,0,204);
+    assert.equal((await scoped("/admin/settings","GET",undefined,0,200)).settings.kioskIdleTimeoutSeconds,90);
+    const menu="/menu/items?restaurantId="+restaurantId+"&kioskId="+id;
+    const brand=(await scoped(menu.replace("items","categories"),"GET",undefined,0,200)).brand;
+    assert.deepEqual([brand.name,brand.kioskName,brand.sessionSeconds,brand.logoUrl],["Test shop","Pickup",90,display.logoUrl]);
+    assert.equal((await scoped(menu,"GET",undefined,0,200)).items.length,0);
+    await scoped(menu.replace(restaurantId,b.product.restaurantId),"GET",undefined,0,404);
+    await post("/payments/quote",payload,key,409);
+    await post("/payments/create",payload,key,409);
+    await scoped(path,"PATCH",{allProducts:false,productIds:[a.product.id]},0,204);
+    assert.deepEqual((await scoped(menu,"GET",undefined,0,200)).items.map(i=>i.id),[a.product.id]);
+    const reissue=await post(path+"/passcode",{},"",200,headers);
+    await post("/devices/pair",reissue,"",409);
+    await post("/devices/heartbeat",{issue:null},key);
+    await prisma.kiosk.update({where:{id},data:{lastSeen:null,setupExpires:new Date(0)}});
+    await post("/devices/pair",reissue,"",403);
+    const fresh=await post(path+"/passcode",{},"",200,headers);
+    const renewed=await post("/devices/pair",fresh,"");
+    await post("/devices/heartbeat",{issue:null},key,403);
+    await post("/devices/heartbeat",{issue:null},renewed.key);
+  });
   await t.test("Project isolation, suspension and signed update checks", async()=>{
     const headers={Authorization:"Bearer "+tokens[2],"Content-Type":"application/json"};
     const restaurantId=a.product.restaurantId;

@@ -7,7 +7,17 @@ import { authenticate, authorize } from "../middleware/auth.js";
 import { AppError } from "../middleware/error.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 
+import {
+  profiles,
+  assignment,
+  checkAssignment,
+  codeSchema,
+  newPasscode,
+  publicCode,
+} from "./profiles.js";
+
 export const devicesRouter = Router();
+devicesRouter.use(profiles);
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
 export async function device(req: Request) {
@@ -41,6 +51,10 @@ devicesRouter.get(
         id: true,
         name: true,
         number: true,
+        kioskCode: true,
+        allProducts: true,
+        productIds: true,
+        setupExpires: true,
         branch: true,
         projectId: true,
         project: { select: { name: true, isActive: true } },
@@ -62,7 +76,8 @@ devicesRouter.get(
             ? "Disabled"
             : !k.lastSeen
               ? "No check-in"
-              : k.lastSeen.getTime() < offlineBefore || k.issue === "Internet offline"
+              : k.lastSeen.getTime() < offlineBefore ||
+                  k.issue === "Internet offline"
                 ? "Offline"
                 : k.issue === "Printer issue"
                   ? "Printer issue"
@@ -79,6 +94,9 @@ devicesRouter.post(
     const data = z
       .object({
         restaurantId: z.string().uuid(),
+        pairByCode: z.boolean().optional(),
+        kioskCode: codeSchema.optional(),
+        ...assignment,
         branch: z.string().trim().max(100).optional(),
         projectId: z.string().uuid(),
         name: z.string().trim().min(1).max(100),
@@ -86,10 +104,45 @@ devicesRouter.post(
       .parse(req.body);
     await requireProject(data.restaurantId, data.projectId);
     const key = randomBytes(32).toString("hex");
-    const kiosk = await prisma.kiosk.create({
-      data: { ...data, keyHash: hash(key) },
+    const { pairByCode, kioskCode, ...fields } = data;
+    await checkAssignment(data.restaurantId, fields);
+    const setup = pairByCode ? await newPasscode() : null;
+    const kiosk = await prisma.$transaction(async (db) => {
+      const created = await db.kiosk.create({
+        data: {
+          ...fields,
+          keyHash: hash(key),
+          setupHash: setup?.setupHash,
+          setupExpires: setup?.setupExpires,
+        },
+      });
+      let code = kioskCode || publicCode(created.number);
+      if (
+        !kioskCode &&
+        (await db.kiosk.findUnique({
+          where: { kioskCode: code },
+          select: { id: true },
+        }))
+      )
+        code += "-" + randomBytes(3).toString("hex").toUpperCase();
+      return db.kiosk.update({
+        where: { id: created.id },
+        data: { kioskCode: code },
+      });
     });
-    res.status(201).json({ id: kiosk.id, key });
+    res
+      .set("Cache-Control", "no-store")
+      .status(201)
+      .json(
+        setup
+          ? {
+              id: kiosk.id,
+              kioskCode: kiosk.kioskCode,
+              passcode: setup.passcode,
+              expiresAt: setup.setupExpires,
+            }
+          : { id: kiosk.id, key },
+      );
   }),
 );
 async function requireProject(restaurantId: string, id: string) {
@@ -134,11 +187,13 @@ devicesRouter.delete(
 devicesRouter.patch(
   "/:id",
   authenticate,
-  authorize("super_admin"),
+  authorize("super_admin", "admin"),
   asyncHandler(async (req, res) => {
     const data = z
       .object({
         enabled: z.boolean(),
+        ...assignment,
+        kioskCode: codeSchema,
         name: z.string().trim().min(1).max(100),
         branch: z.string().trim().max(100),
         projectId: z.string().uuid(),
@@ -149,9 +204,22 @@ devicesRouter.patch(
     const kiosk = await prisma.kiosk.findUniqueOrThrow({
       where: { id: req.params.id },
     });
+    if (
+      req.user!.role !== "super_admin" &&
+      (req.user!.restaurantId !== kiosk.restaurantId ||
+        data.enabled !== undefined ||
+        data.projectId !== undefined ||
+        data.kioskCode !== undefined)
+    )
+      throw new AppError(403, "Only Super Admin can change kiosk access.");
+    await checkAssignment(kiosk.restaurantId, data);
     if (data.projectId)
       await requireProject(kiosk.restaurantId, data.projectId);
     await prisma.kiosk.update({ where: { id: kiosk.id }, data });
+    await logActivity(req.user, "kiosk.edit", {
+      kioskId: kiosk.id,
+      fields: Object.keys(data),
+    });
     res.sendStatus(204);
   }),
 );
@@ -319,7 +387,14 @@ devicesRouter.post(
           orderBy: { id: "asc" },
           select: { id: true, tokenNumber: true, total: true },
         });
-    res.json({ restaurantId: kiosk.restaurantId, ticket, checkForUpdate });
+    res.json({
+      restaurantId: kiosk.restaurantId,
+      kioskId: kiosk.id,
+      shopName: kiosk.restaurant.name,
+      kioskName: kiosk.name,
+      ticket,
+      checkForUpdate,
+    });
   }),
 );
 devicesRouter.post(

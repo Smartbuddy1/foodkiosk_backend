@@ -29,8 +29,8 @@ kiosk, in the frontend, in Git, in chat or on a command line.
 
 Use an idle period and the existing deployment account. Stop if any command fails.
 Check the current Food database backup and record the current Git commit first.
-This release adds no migrations. The API container will apply any unrelated
-pending migrations already present, so review those before restarting.
+Review [the kiosk rollout guide](KIOSK-1.2.md) and any pending migrations
+before restart. The API applies migrations automatically.
 Keep the database EC2, network routes and existing environment intact.
 
 In the existing backend checkout, use the actual path on that host.
@@ -93,9 +93,9 @@ Dashboard registration and a real capture still need an operator check.
 
 1. Use the Windows Food Kiosk Pilot and the installed receipt printer. Enter
    `https://aaryainnovtech.com/foodkiosk/` as the site. Leave the API field
-   blank for the current proxy. Use the kiosk pairing key from Super Admin.
-   A paired pilot on the new web build needs no EXE change. Use the website
-   update check on its idle welcome screen or reopen the app while idle.
+   blank for the current proxy. Use the kiosk ID and one-time passcode from
+   Super Admin for a new Windows 1.2.0 pilot. Preserve the existing device
+   profile on upgrade. Verify the agent version before restricting products.
 2. Verify the assigned restaurant, printer and menu. Review an order.
    The kiosk has no coupon, card, cash or simulated payment option. It should
    display the exact INR amount and a single-use UPI QR lasting three minutes.

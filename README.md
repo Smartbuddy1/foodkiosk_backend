@@ -151,6 +151,10 @@ It creates a Default Project for each client with kiosks. New devices require
 an active client and matching active project. Suspend existing clients and
 disable previously used kiosks to preserve history.
 
+See [Kiosk 1.2 rollout](deploy/backend/KIOSK-1.2.md) before deploying shop branding,
+inactivity, kiosk ID and passcode setup, or product selection. The current
+admin requests a one-time setup passcode. Legacy clients retain the key flow.
+
 ## Optional signed release notices
 
 The Windows agent uses its own configured HTTPS feed and verifies the Windows
