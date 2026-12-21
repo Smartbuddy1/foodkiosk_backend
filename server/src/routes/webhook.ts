@@ -1,4 +1,4 @@
-import { checkQr } from "../services/upiQr.js";
+import { checkQr, handleQrPayment } from "../services/upiQr.js";
 import { prisma } from "../config/prisma.js";
 import crypto from "node:crypto";
 import { env } from "../config/env.js";
@@ -44,17 +44,24 @@ export const webhook = asyncHandler(async (req, res) => {
     )
       await checkQr(id, { creditedPaymentId: payment });
   }
-  if (event.event === "payment.captured") {
-    const p = event.payload?.payment?.entity;
-    if (typeof p?.id !== "string" || !p.id) throw new AppError(400, "Missing payment");
-    if (
-      typeof p.order_id === "string" && p.order_id &&
-      (await prisma.order.findUnique({
-        where: { razorpayOrderId: p.order_id },
-        select: { id: true },
-      }))
-    )
-      await settle(p.order_id, p.id);
+  if (["payment.captured", "payment.failed", "order.paid"].includes(event.event)) {
+    const payment = event.payload?.payment?.entity;
+    if (typeof payment?.id !== "string" || !/^pay_[A-Za-z0-9_]{1,96}$/.test(payment.id))
+      throw new AppError(400, "Missing payment");
+    const order = event.payload?.order?.entity?.id;
+    if (order && payment.order_id && order !== payment.order_id)
+      throw new AppError(400, "Conflicting order IDs");
+    const orderId = payment.order_id || order;
+    const failed = event.event === "payment.failed";
+    const checkout = typeof orderId === "string" && orderId && await prisma.order.findUnique({
+      where: { razorpayOrderId: orderId },
+      select: { paymentStatus: true },
+    });
+    if (checkout) {
+      if (!failed && checkout.paymentStatus === "PENDING") await settle(orderId, payment.id);
+    } else if (!payment.method || payment.method === "upi") {
+      await handleQrPayment(payment.id, failed);
+    }
   }
   res.sendStatus(204);
 });

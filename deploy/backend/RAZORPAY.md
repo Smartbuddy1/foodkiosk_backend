@@ -14,9 +14,22 @@ Use the following [webhook settings](https://razorpay.com/docs/webhooks/setup-ed
 | Setting | Value |
 | --- | --- |
 | Public HTTPS endpoint | `https://aaryainnovtech.com/foodkiosk/api/payments/webhook` |
-| QR event | `qr_code.credited` |
-| Legacy checkout event | `payment.captured` |
+| Payment events | `payment.captured`, `payment.failed` |
+| Order event | `order.paid` |
 | Secret | A dedicated, random secret stored in the operator's password manager |
+
+Select those three events. If the dashboard omits `qr_code.credited`, skip it.
+An existing subscription to that event can stay. The [payment events](https://razorpay.com/docs/webhooks/payments/)
+and [order event](https://razorpay.com/docs/webhooks/orders/) use the same URL.
+For a direct UPI payment the backend resolves the QR using the payment ID
+and checks the captured payment, amount and currency against the exact QR.
+A failed attempt can be retried while the QR is open. It cannot reverse a
+successful order. The existing kiosk poll covers delayed notifications.
+Live UPI QR access is still required to create the code.
+
+Prepare the new webhook secret now. If payments are disabled on the backend,
+wait until step 4 succeeds before enabling webhook delivery on the Dashboard.
+A disabled Food API returns HTTP 503. Keep the same secret in both places.
 
 The public URL uses the existing web proxy. The API receives POST
 `/api/payments/webhook` with the original JSON bytes and Razorpay signature.
@@ -89,7 +102,9 @@ non-payment probe routed through the public webhook. It sends no customer data
 and creates no order. This checks the secret and the proxy path. Razorpay
 Dashboard registration and a real capture still need an operator check.
 
-## 5. Test a paired kiosk before opening it to customers
+## 5. Enable the webhook and test a paired kiosk before opening it to customers
+
+Create or update the Live webhook from step 1. Verify the URL, events and secret.
 
 1. Use the Windows Food Kiosk Pilot and the installed receipt printer. Enter
    `https://aaryainnovtech.com/foodkiosk/` as the site. Leave the API field
@@ -102,7 +117,7 @@ Dashboard registration and a real capture still need an operator check.
 3. Cancel an unpaid QR. No paid order, kitchen ticket or receipt should appear.
 4. With operator approval, pay one low-value order on the physical kiosk.
    This transfers real money. Confirm the merchant and amount before paying.
-   Look for the captured payment and a successful QR webhook delivery in
+   Look for the captured payment and a successful payment.captured delivery in
    Razorpay, a matching order in the correct restaurant, one kitchen order,
    one token and one printed receipt. Check the admin payments report.
 5. If the connection drops after payment, verify the original transaction

@@ -98,6 +98,31 @@ export async function issueQr(order: { id: number; total: number }) {
   }
 }
 
+// A direct UPI QR capture can have no order_id. Resolve its QR through
+// Razorpay, then verify the exact payment against that QR's payment list.
+// Other apps may share this account. Never infer a match from notes or totals.
+export async function handleQrPayment(paymentId: string, failed: boolean) {
+  const result = await gateway().all({ payment_id: paymentId }).catch(() => {
+    throw new AppError(503, "QR payment lookup is temporarily unavailable");
+  });
+  if (!Array.isArray(result?.items)) throw new AppError(503, "Invalid QR lookup");
+  if (result.items.length !== 1) return;
+  const id = result.items[0]?.id;
+  if (typeof id !== "string" || !/^qr_[A-Za-z0-9]+$/.test(id)) return;
+  const order = await prisma.order.findUnique({
+    where: { razorpayQrId: id },
+    select: { paymentStatus: true },
+  });
+  if (!order || order.paymentStatus === "PAID") return;
+  if (failed) {
+    // A failed payment attempt can be followed by a successful retry on
+    // the same active QR. Only ask its waiting kiosk to recheck Razorpay.
+    if (order.paymentStatus === "PENDING") qrChanges.emit(id);
+    return;
+  }
+  await checkQr(id, { creditedPaymentId: paymentId });
+}
+
 type Options = {
   kioskId?: string;
   cancel?: boolean;

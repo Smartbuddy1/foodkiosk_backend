@@ -472,6 +472,85 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     await write(path,"DELETE",undefined,204);
     await write(cat,"DELETE",undefined,204);
   });
+  async function notify(event, entity, code = 204, orderId) {
+    const body = { event, payload: {
+      payment: { entity },
+      ...(orderId ? { order: { entity: { id: orderId } } } : {}),
+    }};
+    const signature = createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET)
+      .update(JSON.stringify(body)).digest("hex");
+    return post("/payments/webhook", body, "", code, { "x-razorpay-signature": signature });
+  }
+
+  await t.test("Direct QR capture without order ID or qr_code.credited wakes only the matching order", async () => {
+    await post("/devices/heartbeat", { issue: null }, a.key);
+    const { id } = await create();
+    const capture = { ...payment, id:"pay_direct", order_id:null };
+    const failed = { ...capture, id:"pay_failed", captured:false, status:"failed" };
+    const current = () => prisma.order.findUniqueOrThrow({where:{razorpayQrId:id}});
+    const mapping = async ({payment_id}) => {
+      assert.ok([capture.id,failed.id].includes(payment_id));
+      return {items:[{id}]};
+    };
+    items = [failed];
+    razorpay.qrCode.all = mapping;
+    await notify("payment.failed",failed);
+    assert.equal((await current()).paymentStatus,"PENDING");
+    razorpay.qrCode.all = async () => { throw Error("gateway unavailable") };
+    await notify("payment.captured",capture,503);
+    for (const matches of [[],[{id:"qr_foreign"}],[{id},{id:"qr_other"}]]) {
+      razorpay.qrCode.all = async () => ({items:matches});
+      await notify("payment.captured",{...capture,notes:{food_order:String((await current()).id)}});
+    }
+    razorpay.qrCode.all = mapping;
+    for (const invalid of [{...capture,id:"pay_someoneElse"},{...capture,amount:1},{...capture,captured:false}]) {
+      items = [invalid];
+      await notify("payment.captured",capture,503);
+      assert.equal((await current()).paymentStatus,"PENDING");
+    }
+    items = [];
+    const listening = post("/payments/qr-status",{id,waitForCapture:true},a.key);
+    await new Promise(resolve=>setTimeout(resolve,100));
+    items = [capture];
+    await notify("payment.captured",capture);
+    const result=await Promise.race([
+      listening,
+      new Promise((_,reject)=>setTimeout(()=>reject(Error("Missing direct capture")),2500).unref()),
+    ]);
+    assert.equal(result.status,"paid");
+    assert.equal(result.order.id,(await current()).id);
+    await notify("payment.captured",capture);
+    await notify("payment.failed",failed);
+    assert.equal((await current()).paymentStatus,"PAID");
+    assert.equal((await current()).razorpayPaymentId,capture.id);
+    assert.equal(await prisma.order.count({where:{razorpayPaymentId:capture.id}}),1);
+  });
+
+  await t.test("order.paid verifies a legacy checkout and ignores repeated captures or later failures", async () => {
+    const {id}=await create();
+    const orderId="order_checkout";
+    const row=await prisma.order.update({
+      where:{razorpayQrId:id},data:{razorpayQrId:null,razorpayOrderId:orderId,qrExpiresAt:null},
+    });
+    const entity={...payment,id:"pay_checkout",order_id:orderId};
+    let calls=0;
+    razorpay.payments.fetch=async pid=>{
+      calls++;
+      assert.equal(pid,entity.id);
+      return {...entity,amount:calls===1 ? 1 : entity.amount};
+    };
+    await notify("payment.failed",{...entity,status:"failed",captured:false});
+    await notify("order.paid",entity,400,"order_another");
+    await notify("order.paid",entity,409,orderId);
+    assert.equal((await prisma.order.findUniqueOrThrow({where:{id:row.id}})).paymentStatus,"PENDING");
+    await notify("order.paid",entity,204,orderId);
+    await notify("payment.captured",entity);
+    await notify("payment.failed",{...entity,status:"failed",captured:false});
+    assert.equal(calls,2);
+    const result=await prisma.order.findUniqueOrThrow({where:{id:row.id}});
+    assert.equal(result.paymentStatus,"PAID");
+    assert.equal(result.razorpayPaymentId,entity.id);
+  });
   await t.test("Simultaneous checkouts reserve distinct tokens", async () => {
     const pending = await Promise.all([create(), create(), create()]);
     const orders = await prisma.order.findMany({

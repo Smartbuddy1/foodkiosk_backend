@@ -109,8 +109,9 @@ bash create-super-admin.sh owner@example.com
 
 For the shared site, use the public webhook endpoint
 `https://aaryainnovtech.com/foodkiosk/api/payments/webhook`. The proxy forwards
-it to `/api/payments/webhook`. Subscribe to `qr_code.credited` and retain
-`payment.captured` for existing checkouts. The Windows setup wizard accepts
+it to `/api/payments/webhook`. Select `payment.captured`, `payment.failed` and `order.paid` in Live mode.
+`qr_code.credited` is optional. Direct UPI captures use a verified payment-to-QR
+lookup and the kiosk continues checking the gateway while waiting. The Windows setup wizard accepts
 the site URL and uses its API proxy when the API field is blank.
 
 ## Updates
