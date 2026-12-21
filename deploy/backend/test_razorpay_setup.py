@@ -36,8 +36,8 @@ class RuntimeEnvTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def run_action(self, action):
-        with patch.object(setup.sys, "argv", ["setup-razorpay.py", action]), \
+    def run_action(self, action, *options):
+        with patch.object(setup.sys, "argv", ["setup-razorpay.py", action, *options]), \
              patch.object(setup.getpass, "getpass", side_effect=AssertionError("unexpected prompt")), \
              patch("builtins.print") as output:
             try:
@@ -85,6 +85,55 @@ class RuntimeEnvTests(unittest.TestCase):
             self.assertEqual(setup.read_field(contents, key), value)
         self.assertEqual(list(self.runtime.parent.iterdir()), [self.runtime])
         self.assertEqual((self.deploy / ".env").read_text(), "FOOD_RUNTIME_ENV_FILE=" + str(self.runtime))
+
+    def save_repeated(self, *names):
+        values = {key: value * (2 if key in names else 1) for key, value in self.values.items()}
+        saved = setup.render(self.base, values).replace("PAYMENTS_ENABLED=true", "PAYMENTS_ENABLED=false")
+        self.runtime.write_bytes(saved.encode())
+        return saved.encode()
+
+    def test_review_applies_only_confirmed_choices_and_keeps_backup(self):
+        original = self.save_repeated(*setup.KEYS)
+        with patch("builtins.input", side_effect=["1", "1", "2"]) as answers, \
+             patch.object(setup, "request", return_value={"entity": "collection", "items": []}) as network:
+            self.run_action("enable", "--review-paste")
+            self.assertEqual(answers.call_count, 3)
+            network.assert_called_once()
+            for value in self.values.values():
+                self.assertNotIn(value, str(answers.call_args_list))
+        expected = dict(self.values)
+        expected["RAZORPAY_WEBHOOK_SECRET"] *= 2
+        self.assertEqual(self.runtime.read_bytes(), setup.render(self.base, expected).encode())
+        copies = list((self.home / ".local/state/food-kiosk").glob("runtime-before-*"))
+        self.assertEqual([copy.read_bytes() for copy in copies], [original])
+
+    def test_cancel_review_does_not_send_or_write_any_credentials(self):
+        original = self.save_repeated(*setup.KEYS[1:])
+        for answer in ["", "11", "0"]:
+            with patch("builtins.input", side_effect=["1", answer]), patch.object(setup, "request") as network:
+                with self.assertRaisesRegex(setup.SetupError, "cancelled"):
+                    self.run_action("enable", "--review-paste")
+                network.assert_not_called()
+                self.assertEqual(self.runtime.read_bytes(), original)
+
+    def test_review_never_tries_an_alternative_or_saves_when_denied(self):
+        original = self.save_repeated("RAZORPAY_KEY_SECRET")
+        for choice in ["1", "2"]:
+            with patch("builtins.input", return_value=choice), \
+                 patch.object(setup, "request", side_effect=setup.SetupError("denied")) as network:
+                with self.assertRaisesRegex(setup.SetupError, "denied"):
+                    self.run_action("enable", "--review-paste")
+                network.assert_called_once()
+                self.assertEqual(self.runtime.read_bytes(), original)
+
+    def test_review_rejects_noninteractive_input(self):
+        self.save_repeated("RAZORPAY_KEY_SECRET")
+        with patch.object(setup.sys.stdin, "isatty", return_value=False), \
+             patch("builtins.input") as prompt, patch.object(setup, "request") as network:
+            with self.assertRaisesRegex(setup.SetupError, "interactive terminal"):
+                self.run_action("enable", "--review-paste")
+            prompt.assert_not_called()
+            network.assert_not_called()
 
     def test_failed_rotation_keeps_active_credentials(self):
         def rotate(command):

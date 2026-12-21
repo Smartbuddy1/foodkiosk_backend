@@ -305,16 +305,35 @@ def edit_runtime(target, before, contents):
     print("Saved the backend environment. Run python3 setup-razorpay.py enable to check and enable payments.")
 
 
-def enable_from_runtime(target, before, contents):
+def review_saved_paste(name, value):
+    # The operator compares lengths with their original. Never print a key or
+    # try alternate values at the gateway. Only an explicit choice can shorten it.
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise SetupError("Review repeated values in a private interactive terminal.")
+    half = len(value) // 2
+    print(f"{name} has two identical halves. Compare with your original.")
+    print(f"1 = keep one copy ({half} characters). 2 = keep the full value ({len(value)} characters).")
+    choice = input("Type 1 or 2 only. Press Enter to cancel. Never paste a key here. ").strip()
+    if choice == "1":
+        return value[:half]
+    if choice == "2":
+        return value
+    raise SetupError("Review cancelled. No changes saved.")
+
+
+def enable_from_runtime(target, before, contents, review_paste=False):
     values = {name: read_field(contents, name) for name in KEYS}
     other_secrets = {read_field(contents, k) for k in ("DATABASE_URL", "JWT_SECRET", "REDIS_URL")}
     for name, value in values.items():
         if not value:
             raise SetupError(f"Fill {name} in the backend runtime file, then retry enable.")
         half = len(value) // 2
-        if name != "RAZORPAY_KEY_ID" and value[:half] == value[half:]:
-            raise SetupError(f"Possible double paste in {name}. Check the file. If intentional, use configure.")
-        if value in other_secrets:
+        if value[:half] == value[half:]:
+            if not review_paste:
+                raise SetupError(f"Possible double paste in {name}. Check the file or run "
+                                 "python3 setup-razorpay.py enable --review-paste.")
+            values[name] = review_saved_paste(name, value)
+        if value in other_secrets or values[name] in other_secrets:
             raise SetupError(f"Use a separate Razorpay value for {name}.")
     after = render(contents, values).encode()
     print("Checking Live QR access with the saved backend credentials.")
@@ -341,7 +360,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["edit", "enable", "configure", "verify"],
                         help="edit the full backend env, enable from saved values, configure with hidden prompts, or verify")
+    parser.add_argument("--review-paste", action="store_true",
+                        help="with enable, review identical halves by length without displaying any secrets")
     args = parser.parse_args()
+    if args.review_paste and args.action != "enable":
+        parser.error("--review-paste is only available with enable")
     os.umask(0o077)
     target = runtime_path()
     before = target.read_bytes()
@@ -352,7 +375,7 @@ def main():
     if args.action == "edit":
         return edit_runtime(target, before, contents)
     if args.action == "enable":
-        return enable_from_runtime(target, before, contents)
+        return enable_from_runtime(target, before, contents, review_paste=args.review_paste)
     if args.action == "verify":
         if read_field(contents, "PAYMENTS_ENABLED") != "true":
             raise SetupError("Payments are disabled in the runtime file.")

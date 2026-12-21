@@ -98,6 +98,19 @@ fields with `PAYMENTS_ENABLED=true` on success. On failure, the file remains
 as saved in the editor. Correct a value with `edit` or retry `enable` after
 merchant activation. Keep the current API running until the check passes.
 
+If the tool reports a double paste, review the saved field privately.
+
+```bash
+python3 setup-razorpay.py enable --review-paste
+```
+
+For each exact repeat, compare the two lengths shown with the original
+credential from your secure records. Type `1` only if one copy matches the
+original, or `2` if the entire saved value is intentional. Press Enter to
+cancel if unsure. Never paste a secret into this choice prompt. The tool
+checks only the chosen values. It saves changes only after QR access passes.
+The webhook secret must still match the value in the Razorpay Dashboard.
+
 The original `python3 setup-razorpay.py configure` remains available for
 hidden prompts. It verifies QR access before asking for the webhook secret
 twice. Both methods use the same backend file.
