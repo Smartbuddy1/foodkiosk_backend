@@ -9,6 +9,8 @@ import json
 import os
 import re
 import secrets
+import shutil
+import subprocess
 import sys
 import tempfile
 import warnings
@@ -258,6 +260,69 @@ def install(target, before, after):
                 temp.unlink()
 
 
+def edit_runtime(target, before, contents):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise SetupError("Open a private interactive terminal to edit the backend environment.")
+    nano = shutil.which("nano")
+    if not nano:
+        raise SetupError("Install nano on the backend EC2, then run edit again.")
+
+    # Work on the full environment in a private editor buffer. Only a saved
+    # change replaces the single Compose runtime file. Exit without saving to cancel.
+    missing = [k for k in FIELDS if not re.search(r"(?m)^[ \t]*(?:export[ \t]+)?" + k + r"[ \t]*=", contents)]
+    if missing:
+        # Existing deployments with credentials and no flag default to enabled.
+        default = "true" if all(read_field(contents, k) for k in KEYS) else "false"
+        contents = contents.rstrip("\r\n") + "\n\n# Razorpay for the installed Food kiosk\n"
+        for name in missing:
+            contents += name + "=" + (default if name == "PAYMENTS_ENABLED" else "") + "\n"
+    initial = contents.encode()
+    with tempfile.TemporaryDirectory(prefix=".food-edit-", dir=Path.home()) as folder:
+        buffer = Path(folder) / "runtime.env"
+        buffer.write_bytes(initial)
+        print("Private editor shows all backend secrets. Save with Ctrl+O, Enter, Ctrl+X.", flush=True)
+        if subprocess.run([nano, "-I", "-R", "-w", str(buffer)]).returncode:
+            raise SetupError("Editor stopped. The backend environment is unchanged.")
+        edited = buffer.read_bytes()
+    if edited == initial:
+        print("No edits saved. The backend environment is unchanged.")
+        return
+    updated = edited.decode("utf-8")
+    for name in ("DATABASE_URL", "JWT_SECRET"):
+        if not read_field(updated, name):
+            raise SetupError("Missing " + name + ". The backend environment is unchanged.")
+    flag = read_field(updated, "PAYMENTS_ENABLED")
+    keys = {k: read_field(updated, k) for k in KEYS}
+    if flag not in ("true", "false"):
+        raise SetupError("Keep a single PAYMENTS_ENABLED=true or PAYMENTS_ENABLED=false line.")
+    if flag == "true":
+        if read_field(contents, "PAYMENTS_ENABLED") != "true":
+            raise SetupError("Keep PAYMENTS_ENABLED=false during setup. Run enable after saving the keys.")
+        if any(keys[k] != read_field(contents, k) for k in KEYS):
+            # A later restart must never load unverified replacement keys in live mode.
+            return enable_from_runtime(target, before, updated)
+    install(target, before, edited)
+    print("Saved the backend environment. Run python3 setup-razorpay.py enable to check and enable payments.")
+
+
+def enable_from_runtime(target, before, contents):
+    values = {name: read_field(contents, name) for name in KEYS}
+    other_secrets = {read_field(contents, k) for k in ("DATABASE_URL", "JWT_SECRET", "REDIS_URL")}
+    for name, value in values.items():
+        if not value:
+            raise SetupError(f"Fill {name} in the backend runtime file, then retry enable.")
+        half = len(value) // 2
+        if name != "RAZORPAY_KEY_ID" and value[:half] == value[half:]:
+            raise SetupError(f"Possible double paste in {name}. Check the file. If intentional, use configure.")
+        if value in other_secrets:
+            raise SetupError(f"Use a separate Razorpay value for {name}.")
+    after = render(contents, values).encode()
+    print("Checking Live QR access with the saved backend credentials.")
+    check_credentials(values)
+    install(target, before, after)
+    print("QR API read access passed. PAYMENTS_ENABLED=true saved. Recreate the API container, then run verify.")
+
+
 def verify(values):
     health = request(SITE, "GET", "/foodkiosk/api/health", {"Cache-Control": "no-cache"})
     if not (health.get("ok") and health.get("service") == "food-kiosk-api" and
@@ -274,7 +339,8 @@ def verify(values):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["configure", "verify"])
+    parser.add_argument("action", choices=["edit", "enable", "configure", "verify"],
+                        help="edit the full backend env, enable from saved values, configure with hidden prompts, or verify")
     args = parser.parse_args()
     os.umask(0o077)
     target = runtime_path()
@@ -283,6 +349,10 @@ def main():
     if not read_field(contents, "DATABASE_URL") or not read_field(contents, "JWT_SECRET"):
         raise SetupError("Select the existing API runtime file, not a template.")
     print("Backend runtime file:", target)
+    if args.action == "edit":
+        return edit_runtime(target, before, contents)
+    if args.action == "enable":
+        return enable_from_runtime(target, before, contents)
     if args.action == "verify":
         if read_field(contents, "PAYMENTS_ENABLED") != "true":
             raise SetupError("Payments are disabled in the runtime file.")

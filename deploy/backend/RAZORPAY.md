@@ -46,35 +46,67 @@ Review [the kiosk rollout guide](KIOSK-1.2.md) and any pending migrations
 before restart. The API applies migrations automatically.
 Keep the database EC2, network routes and existing environment intact.
 
-In the existing backend checkout, use the actual path on that host.
+### Edit the single backend environment
+
+On the backend EC2, use the existing checkout and deployment user. From
+`deploy/backend` run the following in a private SSH session.
 
 ```bash
-cd /var/www/foodkiosk_backend/deploy/backend &&
 git rev-parse HEAD &&
 git pull --ff-only origin main &&
-python3 setup-razorpay.py configure
+python3 setup-razorpay.py edit
 ```
 
-The interactive tool reads the existing `runtime.env` or the literal
-`FOOD_RUNTIME_ENV_FILE` configured in this directory's `.env`. Check the
-displayed path. Enter the Live key ID, Live key secret, then the same webhook
-secret twice. Input is hidden. Use a single-line webhook secret without
-apostrophes or backslashes. No keys are bundled.
+The tool shows the runtime path selected by Compose. This installation uses
+`~/.config/food-kiosk/runtime.env`. All application settings stay together,
+including `DATABASE_URL`, `JWT_SECRET`, origins, any Redis URL and the payment
+settings. Keep the existing path in the Compose `.env` unchanged.
 
-Paste once per prompt and press Enter. Hidden fields stay blank even after a
-successful paste. The first field takes the complete Key ID starting
-with `rzp_live_` from Live mode under [Account & Settings > API Keys](https://razorpay.com/docs/payments/dashboard/account-settings/api-keys/).
-The installer trims outer whitespace and matching quotes around the ID.
-If the ID is missing, masked, repeated or in Test mode, the tool asks again
-before reading any secrets. A format check does not authenticate the keys.
-If the tool warns about a possible double paste in a secret, press Enter to
-retry. Only type `KEEP` if the intended secret itself has two identical halves.
-The tool never shortens the secret automatically.
-The tool checks QR read access immediately after the API Key Secret prompt.
-Only on success does it ask for the webhook secret. A QR HTTP 400 can mean
-several things. The tool maps known error details to fixed messages and never
-prints a raw response. If the error mentions the optional `count` filter, it
-retries the documented QR list once without that filter.
+The editor shows every backend secret. Close screen sharing and avoid
+screenshots or recorded sessions. Nano edits a private temporary copy of
+the entire file. Missing payment fields are added to the editor. Update
+the existing lines once each and keep the other values intact. For a first
+activation leave payments off until the access check succeeds.
+
+```dotenv
+PAYMENTS_ENABLED=false
+RAZORPAY_KEY_ID=
+RAZORPAY_KEY_SECRET=
+RAZORPAY_WEBHOOK_SECRET=
+```
+
+Paste the complete `rzp_live_` ID and API secret from the Food merchant's
+[Live API keys](https://razorpay.com/docs/payments/dashboard/account-settings/api-keys/).
+Use the separate Dashboard webhook secret on the last line. Use single-line
+values without apostrophes or backslashes. Single quotes around each secret
+keep dollar signs literal. In nano press Ctrl+O, Enter, then Ctrl+X. Exit
+without saving to cancel. The tool backs up the old runtime privately,
+installs the edited file and removes the temporary copy. No separate
+Razorpay environment file is needed. If payments are already on and you
+edit a credential, the tool checks Live QR access before replacing the
+active settings. A failed check leaves the active file intact.
+
+### Check saved values and enable
+
+```bash
+python3 setup-razorpay.py enable
+```
+
+This reads the saved values without prompts. It checks for missing values
+and repeated pastes, checks Live QR read access, then writes the payment
+fields with `PAYMENTS_ENABLED=true` on success. On failure, the file remains
+as saved in the editor. Correct a value with `edit` or retry `enable` after
+merchant activation. Keep the current API running until the check passes.
+
+The original `python3 setup-razorpay.py configure` remains available for
+hidden prompts. It verifies QR access before asking for the webhook secret
+twice. Both methods use the same backend file.
+
+### Interpret a failed check
+
+A QR HTTP 400 can have several causes. The tool maps known error details to
+fixed messages and never prints a raw response. If the error mentions the
+optional `count` filter, it retries the documented QR list once without that filter.
 
 When the QR check fails with HTTP 400, 401, 403 or 404, the tool checks the
 same credentials once against the [Payments API](https://razorpay.com/docs/api/payments/fetch-all-payments/).
@@ -87,9 +119,7 @@ It reads only the Payments HTTP status and creates no payment or QR code.
   from the Food merchant account. Include the time, both HTTP statuses and
   `GET /v1/payments/qr_codes`. Ask them to confirm that Live UPI QR Codes are
   enabled for single-use, fixed-amount kiosk payments. After activation,
-  run `python3 setup-razorpay.py configure` again.
-
-Use the separate webhook secret only at the webhook prompts.
+  run `python3 setup-razorpay.py enable` again if you saved the values with `edit`.
 
 A failed access check leaves the runtime file unchanged. Do not restart the
 API until configuration is saved. Before rolling a lost key, identify every
@@ -97,7 +127,7 @@ application using that merchant so the transition can be coordinated.
 If an error persists, report only the diagnostic text. Never paste a key into
 a shell command, chat or screenshot.
 
-The tool checks [QR read access](https://razorpay.com/docs/api/qr-codes/fetch-all/)
+The enable command checks [QR read access](https://razorpay.com/docs/api/qr-codes/fetch-all/)
 without creating a QR or charge. It saves a private rollback copy under
 `~/.local/state/food-kiosk/` and replaces only the three payment credentials
 and the `PAYMENTS_ENABLED` flag. Keep the backup outside the web root.

@@ -24,9 +24,10 @@ Set `API_HOST` in `.env` when running the bundled Caddy proxy. In
 `runtime.env`, set `CLIENT_URL` and `CORS_ORIGIN` to the frontend HTTPS
 origin (for example `https://aaryainnovtech.com`, without the subpath or
 trailing slash). Set `JWT_SECRET` to a random secret of at least 32
-characters. Payments default to enabled and require all three Razorpay settings
-for the intended merchant environment. Generate independent secrets with `openssl rand -hex 48`.
-The webhook secret must match the one configured in Razorpay.
+characters. Generate independent JWT and webhook secrets with `openssl rand -hex 48`.
+Use the same webhook secret in Razorpay. Keep all application secrets in this
+one backend runtime file. The deployment template starts with payments disabled.
+The API defaults to enabled if the flag is omitted, so keep the explicit flag.
 
 For a browser demo with real staff accounts, set `PAYMENTS_ENABLED=false` in
 the API runtime file. The three Razorpay settings can then be omitted.
@@ -34,8 +35,9 @@ The API rejects payment requests and webhooks with 503 and disables refunds
 and QR reconciliation. Keep the production JWT, HTTPS and PostgreSQL settings.
 Publish the frontend's `build:demo` for browser-only simulated receipts.
 Check for `"paymentsEnabled":false` in the Food health response. To accept
-real payments later, configure all three keys, set `PAYMENTS_ENABLED=true`,
-recreate the API container and deploy the paired kiosk frontend.
+real payments later, run `python3 setup-razorpay.py edit` in `deploy/backend` to
+fill the three Razorpay fields in that same file. Run `python3 setup-razorpay.py enable`
+to validate and enable them, then follow the [API rollout and verification steps](deploy/backend/RAZORPAY.md).
 
 Add `DATABASE_URL` to `runtime.env`, including when upgrading from an older
 template. Substitute the private host and URL-encoded password:

@@ -13,6 +13,134 @@ setup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(setup)
 
 
+class RuntimeEnvTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        self.runtime = self.home / ".config/food-kiosk/runtime.env"
+        self.runtime.parent.mkdir(parents=True)
+        self.base = ("DATABASE_URL=private-database\nJWT_SECRET=private-jwt\n"
+                     "CORS_ORIGIN=https://example.test\n# keep this line\n"
+                     "PAYMENTS_ENABLED=false\nRAZORPAY_KEY_ID=\n")
+        self.values = dict(zip(setup.KEYS, ["rzp_live_fixture", "privateTestApi", "hook$with#hash=="]))
+        self.runtime.write_bytes(self.base.encode())
+        self.deploy = self.home / "deploy"
+        self.deploy.mkdir()
+        (self.deploy / ".env").write_text("FOOD_RUNTIME_ENV_FILE=" + str(self.runtime))
+        for p in [patch.object(setup, "HERE", self.deploy), patch.object(Path, "home", return_value=self.home),
+                  patch.dict(setup.os.environ, {"FOOD_RUNTIME_ENV_FILE": ""}),
+                  patch.object(setup.sys.stdin, "isatty", return_value=True),
+                  patch.object(setup.sys.stdout, "isatty", return_value=True),
+                  patch.object(setup.shutil, "which", return_value="nano")]:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_action(self, action):
+        with patch.object(setup.sys, "argv", ["setup-razorpay.py", action]), \
+             patch.object(setup.getpass, "getpass", side_effect=AssertionError("unexpected prompt")), \
+             patch("builtins.print") as output:
+            try:
+                setup.main()
+            finally:
+                for value in (*self.values.values(), "private-database", "private-jwt"):
+                    self.assertNotIn(value, str(output.call_args_list))
+
+    def fill_editor(self, command):
+        self.assertEqual(command[:-1], ["nano", "-I", "-R", "-w"])
+        buffer = Path(command[-1])
+        self.assertNotEqual(buffer, self.runtime)
+        contents = buffer.read_text()
+        self.assertIn(self.base, contents)
+        for key, value in self.values.items():
+            self.assertEqual(contents.count(key + "="), 1)
+            contents = contents.replace(key + "=", key + "=" + value)
+        buffer.write_bytes(contents.encode())
+        return Mock(returncode=0)
+
+    def test_single_runtime_edit_and_enable_with_retry(self):
+        with patch.object(setup.subprocess, "run", side_effect=self.fill_editor), \
+             patch.object(setup, "request") as network:
+            self.run_action("edit")
+            network.assert_not_called()
+            saved = self.runtime.read_bytes()
+            self.assertIn(b"PAYMENTS_ENABLED=false", saved)
+            self.assertFalse(list(self.home.glob(".food-edit-*")))
+            copies = list((self.home / ".local/state/food-kiosk").glob("runtime-before-*"))
+            self.assertEqual([copy.read_bytes() for copy in copies], [self.base.encode()])
+            network.side_effect = setup.SetupError("QR API HTTP 400")
+            with self.assertRaisesRegex(setup.SetupError, "400"):
+                self.run_action("enable")
+            self.assertEqual(self.runtime.read_bytes(), saved)
+            network.side_effect = None
+            network.return_value = {"entity": "collection", "items": []}
+            self.run_action("enable")
+            self.assertEqual(network.call_count, 2)
+            self.assertTrue(all(call.args[:3] == ("api.razorpay.com", "GET", "/v1/payments/qr_codes?count=1")
+                                for call in network.call_args_list))
+        contents = self.runtime.read_text()
+        self.assertTrue(contents.startswith(self.base.split("PAYMENTS_ENABLED")[0]))
+        self.assertEqual(setup.read_field(contents, "PAYMENTS_ENABLED"), "true")
+        for key, value in self.values.items():
+            self.assertEqual(setup.read_field(contents, key), value)
+        self.assertEqual(list(self.runtime.parent.iterdir()), [self.runtime])
+        self.assertEqual((self.deploy / ".env").read_text(), "FOOD_RUNTIME_ENV_FILE=" + str(self.runtime))
+
+    def test_failed_rotation_keeps_active_credentials(self):
+        def rotate(command):
+            path = Path(command[-1])
+            path.write_text(path.read_text().replace("privateTestApi", "rotationFixture"))
+            return Mock(returncode=0)
+
+        original = setup.render(self.base, self.values).encode()
+        self.runtime.write_bytes(original)
+        with patch.object(setup.subprocess, "run", side_effect=rotate), \
+             patch.object(setup, "request", side_effect=setup.SetupError("denied")) as network:
+            with self.assertRaisesRegex(setup.SetupError, "denied"):
+                self.run_action("edit")
+            network.assert_called_once()
+        self.assertEqual(self.runtime.read_bytes(), original)
+
+    def test_edit_cancel_preserves_original_and_makes_no_requests(self):
+        with patch.object(setup.subprocess, "run", return_value=Mock(returncode=0)), \
+             patch.object(setup, "request") as network:
+            self.run_action("edit")
+            self.assertEqual(self.runtime.read_bytes(), self.base.encode())
+            self.assertFalse(list(self.home.glob(".food-edit-*")))
+            network.assert_not_called()
+
+    def test_editor_cannot_accidentally_erase_required_fields_or_activate(self):
+        for change in ["JWT_SECRET=private-jwt", "DATABASE_URL=private-database",
+                       "PAYMENTS_ENABLED=false", "duplicate"]:
+            def fake_editor(command):
+                path = Path(command[-1])
+                text = path.read_text().replace(change, "")
+                if change == "duplicate":
+                    text += "RAZORPAY_KEY_ID=rzp_live_duplicate\n"
+                path.write_text(text)
+                return Mock(returncode=0)
+            with self.subTest(change=change), patch.object(setup.subprocess, "run", side_effect=fake_editor):
+                with self.assertRaises(setup.SetupError):
+                    self.run_action("edit")
+                self.assertEqual(self.runtime.read_bytes(), self.base.encode())
+
+    def test_bad_saved_values_rejected_before_network_or_install(self):
+        for key, value in [("RAZORPAY_KEY_ID", "rzp_live_fixture" * 2), ("RAZORPAY_KEY_ID", "rzp_test_example"),
+                           ("RAZORPAY_KEY_SECRET", ""), ("RAZORPAY_KEY_SECRET", "private-jwt"),
+                           ("RAZORPAY_KEY_SECRET", "privateTestApi" * 2),
+                           ("RAZORPAY_WEBHOOK_SECRET", "privateTestApi"),
+                           ("RAZORPAY_WEBHOOK_SECRET", "private-database")]:
+            with self.subTest(key=key), patch.object(setup, "request") as network:
+                saved = setup.render(self.base, {**self.values, key: value}).replace("ENABLED=true", "ENABLED=false")
+                self.runtime.write_bytes(saved.encode())
+                with self.assertRaises(setup.SetupError) as err:
+                    self.run_action("enable")
+                if value:
+                    self.assertNotIn(value, str(err.exception))
+                self.assertEqual(self.runtime.read_bytes(), saved.encode())
+                network.assert_not_called()
+
+
 class SetupTests(unittest.TestCase):
     def setUp(self):
         self.values = dict(zip(setup.KEYS, ["rzp_live_fixture", "fixtureOnly", "another$fixture#secret"]))
