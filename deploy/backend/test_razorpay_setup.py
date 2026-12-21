@@ -52,7 +52,8 @@ class SetupTests(unittest.TestCase):
 
     def test_invalid_id_retries_before_secrets_without_disclosing_input(self):
         key, secret, webhook = self.values.values()
-        bad = ["", "rzp_test_example", "rzp_live_***", secret, "rzp_live_", "rzp_live_a b"]
+        bad = ["", "rzp_test_example", "rzp_live_***", secret, "rzp_live_", "rzp_live_a b",
+               key + key, key + "rzp_live_other"]
         with tempfile.TemporaryDirectory() as folder:
             file = Path(folder) / "runtime.env"
             file.write_bytes(self.original.encode())
@@ -67,12 +68,35 @@ class SetupTests(unittest.TestCase):
                 self.assertEqual(labels, ["RAZORPAY_KEY_ID"] * (len(bad)+1) + [*setup.KEYS[1:], "Repeat"])
                 messages = str(output.call_args_list)
                 for hint in ["No Key ID", "Test Key ID", "Masked", "Missing rzp_live_", "Only the prefix",
-                             "Unexpected characters", "Live Key ID format OK"]:
+                             "Unexpected characters", "Multiple Live Key IDs", "Live Key ID format OK"]:
                     self.assertIn(hint, messages)
                 for value in [secret, webhook, key, "rzp_test_example", "rzp_live_***", "rzp_live_a b"]:
                     self.assertNotIn(value, messages)
                 network.assert_called_once()
                 install.assert_called_once_with(file, file.read_bytes(), setup.render(file.read_text(), self.values).encode())
+
+    def test_double_pasted_key_never_reaches_razorpay(self):
+        key, secret, _ = self.values.values()
+        with patch.object(setup, "request") as network:
+            with self.assertRaisesRegex(setup.SetupError, "Multiple Live Key IDs") as err:
+                setup.check_key_pair(key * 2, secret)
+            self.assertNotIn(key, str(err.exception))
+            network.assert_not_called()
+
+    def test_double_paste_can_be_retried_without_exposing_or_cutting_secrets(self):
+        for name in setup.KEYS[1:]:
+            secret = self.values[name]
+            with self.subTest(name=name), patch("builtins.print") as output, \
+                 patch.object(setup.getpass, "getpass", side_effect=[secret * 2, "", secret]) as prompt:
+                self.assertEqual(setup.read_secret(name), secret)
+                self.assertEqual(prompt.call_count, 3)
+                self.assertIn("Possible double paste", str(output.call_args_list))
+                self.assertNotIn(secret, str(output.call_args_list) + str(prompt.call_args_list))
+
+    def test_intentionally_repeated_secret_is_preserved_on_confirmation(self):
+        value = self.values["RAZORPAY_WEBHOOK_SECRET"] * 2
+        with patch.object(setup.getpass, "getpass", side_effect=[value, "KEEP"]), patch("builtins.print"):
+            self.assertEqual(setup.read_secret("RAZORPAY_WEBHOOK_SECRET"), value)
 
     def test_qr_denied_checks_only_payments_status_before_webhook_or_save(self):
         for qr, payments, hint in [(401, 200, "Payments API OK"), (403, 200, "Payments API OK"),

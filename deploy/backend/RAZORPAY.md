@@ -61,11 +61,15 @@ displayed path. Enter the Live key ID, Live key secret, then the same webhook
 secret twice. Input is hidden. Use a single-line webhook secret without
 apostrophes or backslashes. No keys are bundled.
 
-Copy one value per prompt. The first field takes the complete Key ID starting
+Paste once per prompt and press Enter. Hidden fields stay blank even after a
+successful paste. The first field takes the complete Key ID starting
 with `rzp_live_` from Live mode under [Account & Settings > API Keys](https://razorpay.com/docs/payments/dashboard/account-settings/api-keys/).
 The installer trims outer whitespace and matching quotes around the ID.
-If the ID is missing, masked or in Test mode, it asks for the ID again
+If the ID is missing, masked, repeated or in Test mode, the tool asks again
 before reading any secrets. A format check does not authenticate the keys.
+If the tool warns about a possible double paste in a secret, press Enter to
+retry. Only type `KEEP` if the intended secret itself has two identical halves.
+The tool never shortens the secret automatically.
 The tool checks QR read access immediately after the API Key Secret prompt.
 Only on success does it ask for the webhook secret. If Razorpay denies QR
 access with HTTP 401 or 403, the same pair is checked once against the

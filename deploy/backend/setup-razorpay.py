@@ -103,6 +103,8 @@ def validate_live_id(key):
         raise SetupError("Masked or truncated Key ID. Copy the full Live Key ID from API Keys.")
     if not key.startswith("rzp_live_"):
         raise SetupError("Missing rzp_live_ prefix. Copy the Key ID field, not a secret or Merchant ID.")
+    if key.count("rzp_live_") > 1:
+        raise SetupError("Multiple Live Key IDs detected. Paste the Key ID once and press Enter.")
     if key == "rzp_live_":
         raise SetupError("Only the prefix was received. Paste the complete Live Key ID.")
     if not re.fullmatch(r"rzp_live_[A-Za-z0-9_-]+", key):
@@ -125,6 +127,18 @@ def read_live_id():
             continue
         print("Live Key ID format OK. Enter the matching API Key Secret next.")
         return key
+
+
+def read_secret(name):
+    while True:
+        value = getpass.getpass(f"{name} (hidden) ")
+        half = len(value) // 2
+        if not value or value[:half] != value[half:]:
+            return value
+        # A deliberately repeated value is possible. Never shorten a credential.
+        print(f"Possible double paste in {name}. Press Enter to re-enter it.")
+        if getpass.getpass("To keep the entire value as entered, type KEEP (hidden) ") == "KEEP":
+            return value
 
 
 def validate_secret(name, value):
@@ -243,12 +257,13 @@ def main():
     warnings.simplefilter("error", getpass.GetPassWarning)
     print("One Live merchant account for every restaurant. No credentials go to Windows.")
     print("Webhook URL https://" + SITE + WEBHOOK)
+    print("Paste once per prompt and press Enter. Hidden input shows no characters or dots.")
     key = read_live_id()
-    secret = getpass.getpass("RAZORPAY_KEY_SECRET (hidden) ")
+    secret = read_secret("RAZORPAY_KEY_SECRET")
     print("Checking Live QR access. On HTTP 401 or 403, checking Payments API status only.")
     check_key_pair(key, secret)
     print("QR API read access passed. Enter your separate webhook secret.")
-    webhook = getpass.getpass("RAZORPAY_WEBHOOK_SECRET (hidden) ")
+    webhook = read_secret("RAZORPAY_WEBHOOK_SECRET")
     check_webhook_secret(key, secret, webhook)
     if getpass.getpass("Repeat webhook secret (hidden) ") != webhook:
         raise SetupError("Webhook secrets do not match.")
