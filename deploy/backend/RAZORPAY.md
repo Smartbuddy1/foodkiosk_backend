@@ -71,14 +71,23 @@ If the tool warns about a possible double paste in a secret, press Enter to
 retry. Only type `KEEP` if the intended secret itself has two identical halves.
 The tool never shortens the secret automatically.
 The tool checks QR read access immediately after the API Key Secret prompt.
-Only on success does it ask for the webhook secret. If Razorpay denies QR
-access with HTTP 401 or 403, the same pair is checked once against the
-[Payments API](https://razorpay.com/docs/api/payments/fetch-all-payments/).
-Only the HTTP status is used. No payment body is read and no charge is created.
+Only on success does it ask for the webhook secret. A QR HTTP 400 can mean
+several things. The tool maps known error details to fixed messages and never
+prints a raw response. If the error mentions the optional `count` filter, it
+retries the documented QR list once without that filter.
+
+When the QR check fails with HTTP 400, 401, 403 or 404, the tool checks the
+same credentials once against the [Payments API](https://razorpay.com/docs/api/payments/fetch-all-payments/).
+It reads only the Payments HTTP status and creates no payment or QR code.
 
 - Both APIs return 401. Confirm that the Live ID and API secret belong to
   the same active pair. Check merchant access restrictions if the pair is correct.
-- Payments API OK, QR denied. Ask Razorpay to check Live UPI QR permissions.
+- Payments API OK, QR still failing. The Payments endpoint accepted the
+  credentials. Keep the keys and contact [Razorpay Support](https://razorpay.com/support/)
+  from the Food merchant account. Include the time, both HTTP statuses and
+  `GET /v1/payments/qr_codes`. Ask them to confirm that Live UPI QR Codes are
+  enabled for single-use, fixed-amount kiosk payments. After activation,
+  run `python3 setup-razorpay.py configure` again.
 
 Use the separate webhook secret only at the webhook prompts.
 

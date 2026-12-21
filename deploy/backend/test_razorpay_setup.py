@@ -99,7 +99,9 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(setup.read_secret("RAZORPAY_WEBHOOK_SECRET"), value)
 
     def test_qr_denied_checks_only_payments_status_before_webhook_or_save(self):
-        for qr, payments, hint in [(401, 200, "Payments API OK"), (403, 200, "Payments API OK"),
+        for qr, payments, hint in [(400, 200, "Payments API OK"), (400, 401, "Payments API HTTP 401"),
+                                    (400, 400, "Payments API HTTP 400"), (404, 200, "Payments API OK"),
+                                    (401, 200, "Payments API OK"), (403, 200, "Payments API OK"),
                                     (401, 401, "401 on both"), (401, 403, "Payments API HTTP 403")]:
             with self.subTest(qr=qr, payments=payments), tempfile.TemporaryDirectory() as folder:
                 file = Path(folder) / "runtime.env"
@@ -112,6 +114,9 @@ class SetupTests(unittest.TestCase):
                      patch.object(setup.http.client, "HTTPSConnection") as client, \
                      patch.object(setup, "install") as install, patch("builtins.print") as output:
                     first, second = Mock(status=qr), Mock(status=payments)
+                    first.read.return_value = json.dumps({"error": {
+                        "description": "UPI QR is not enabled for this merchant " + key,
+                        "metadata": {"private": secret}}}).encode()
                     conn = client.return_value
                     conn.getresponse.side_effect = [first, second]
                     with self.assertRaisesRegex(setup.SetupError, hint) as exc:
@@ -124,10 +129,71 @@ class SetupTests(unittest.TestCase):
                     self.assertEqual([c.args for c in requests], [
                         ("GET", "/v1/payments/qr_codes?count=1"), ("GET", "/v1/payments?count=1")])
                     self.assertEqual(requests[0].kwargs["headers"], requests[1].kwargs["headers"])
-                    first.read.assert_not_called()
+                    if qr == 400:
+                        first.read.assert_called_once_with(8192)
+                        self.assertIn("QR API HTTP 400", str(exc.exception))
+                        self.assertIn("feature restriction", str(exc.exception))
+                    else:
+                        first.read.assert_not_called()
                     second.read.assert_not_called()
                     for value in (key, secret, requests[0].kwargs["headers"]["Authorization"]):
                         self.assertNotIn(value, str(exc.exception) + str(output.call_args_list))
+
+    def test_qr_error_hints_use_only_fixed_messages(self):
+        for field, value, hint in [
+            ("reason", "authentication_failed", "authentication"),
+            ("description", "The requested URL was not found on the server.", "missing route"),
+            ("description", "Merchant not activated", "account activation"),
+            ("code", "SERVER_ERROR", "service error"),
+            ("description", "unknown", ""),
+        ]:
+            with self.subTest(hint=hint):
+                response = Mock()
+                error = {field: value, "metadata": {"key": self.values["RAZORPAY_KEY_ID"]}}
+                response.read.return_value = json.dumps({"error": error}).encode()
+                result = setup.qr_bad_request_hint(response)
+                self.assertIn(hint, result)
+                self.assertNotIn(self.values["RAZORPAY_KEY_ID"], result)
+                if not hint:
+                    self.assertEqual(result, "")
+
+    def test_unknown_qr_400_still_checks_payments_without_printing_error(self):
+        for body in (b'<html>private</html>', b'{"error":null}', b'[]', b'{"error":{"reason":"private"}}'):
+            with patch.object(setup.http.client, "HTTPSConnection") as client:
+                failure, payments = Mock(status=400), Mock(status=200)
+                failure.read.return_value = body
+                client.return_value.getresponse.side_effect = [failure, payments]
+                with self.assertRaisesRegex(setup.SetupError, "Payments API OK") as exc:
+                    setup.check_credentials(self.values)
+                self.assertIn("QR API HTTP 400", str(exc.exception))
+                self.assertNotIn("private", str(exc.exception))
+                payments.read.assert_not_called()
+
+    def test_explicit_count_rejection_retries_unfiltered_qr_list_only_once(self):
+        for retry_status in (200, 400):
+            with self.subTest(retry=retry_status), patch.object(setup.http.client, "HTTPSConnection") as client:
+                failed, retry, payments = Mock(status=400), Mock(status=retry_status), Mock(status=200)
+                failed.read.return_value = b'{"error":{"field":"count"}}'
+                conn = client.return_value
+                conn.getresponse.side_effect = [failed, retry, payments]
+                expected = [("GET", "/v1/payments/qr_codes?count=1"), ("GET", "/v1/payments/qr_codes")]
+                if retry_status == 200:
+                    retry.read.return_value = b'{"entity":"collection","items":[]}'
+                    setup.check_credentials(self.values)
+                else:
+                    retry.read.return_value = failed.read.return_value
+                    expected.append(("GET", "/v1/payments?count=1"))
+                    with self.assertRaisesRegex(setup.SetupError, "QR API HTTP 400"):
+                        setup.check_credentials(self.values)
+                self.assertEqual([call.args for call in conn.request.call_args_list], expected)
+                payments.read.assert_not_called()
+
+    def test_local_webhook_400_does_not_start_gateway_diagnostics(self):
+        with patch.object(setup.http.client, "HTTPSConnection") as client:
+            client.return_value.getresponse.return_value.status = 400
+            with self.assertRaisesRegex(setup.SetupError, "returned HTTP 400"):
+                setup.request(setup.SITE, "POST", setup.WEBHOOK, {})
+            client.assert_called_once_with(setup.SITE, timeout=12)
 
     def test_obvious_secret_paste_errors_rejected_locally(self):
         with patch.object(setup, "request") as network:

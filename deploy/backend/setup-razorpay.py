@@ -19,6 +19,8 @@ SITE = "aaryainnovtech.com"
 WEBHOOK = "/foodkiosk/api/payments/webhook"
 KEYS = ("RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET")
 FIELDS = ("PAYMENTS_ENABLED",) + KEYS
+QR_LIST = "/v1/payments/qr_codes"
+COUNT_HINT = "QR response mentions the count parameter."
 
 
 class SetupError(Exception):
@@ -54,26 +56,59 @@ def runtime_path():
     return target.resolve()
 
 
-def qr_denial(status, headers):
+def qr_bad_request_hint(response):
+    # Only report fixed labels. Error descriptions can echo input or include
+    # account details. Unreadable errors must not prevent the status check.
+    try:
+        payload = json.loads(response.read(8192))
+    except (ValueError, TypeError, RecursionError, OSError, http.client.HTTPException):
+        return ""
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return ""
+    detail = " ".join(error[k] for k in ("description", "reason")
+                      if isinstance(error.get(k), str)).lower().replace("_", " ")
+    if "authentication" in detail or ("invalid" in detail and ("api key" in detail or "api secret" in detail)):
+        return "QR response mentions authentication."
+    if "url was not found" in detail or "id provided does not exist" in detail:
+        return "QR response reports a missing route or ID."
+    if "kyc" in detail or ("not activated" in detail and "qr" not in detail):
+        return "QR response mentions account activation or KYC."
+    if any(term in detail for term in ("not enabled", "not activated", "not allowed", "not authorised",
+                                       "not authorized", "access denied", "permission", "disabled")):
+        return "QR response indicates an access or feature restriction."
+    if error.get("field") == "count" or re.search(r"\bcount\b", detail):
+        return COUNT_HINT
+    if "trouble completing" in detail or error.get("code") == "SERVER_ERROR":
+        return "QR response reports a service error. Retry later."
+    return ""
+
+
+def qr_denial(status, headers, hint=""):
     # Compare endpoint access with the same pair. Never read a payment body,
     # follow redirects, or persist credentials after a failed QR check.
+    qr_status = f"QR API HTTP {status}."
+    if hint:
+        qr_status += " " + hint
     conn = http.client.HTTPSConnection("api.razorpay.com", timeout=12)
     try:
         conn.request("GET", "/v1/payments?count=1", headers=headers)
         payments = conn.getresponse().status
     except (OSError, http.client.HTTPException):
-        return SetupError(f"QR API HTTP {status}. Payments API check unavailable. No changes saved.")
+        return SetupError(f"{qr_status} Payments API check unavailable. No changes saved.")
     finally:
         conn.close()
     if payments == 200:
-        return SetupError(f"Payments API OK. QR API HTTP {status}. Check Live UPI QR Codes access "
-                          "with Razorpay for this merchant. No changes saved.")
+        return SetupError(f"Payments API OK (HTTP 200). {qr_status} "
+                          "Ask Razorpay Support to check GET /v1/payments/qr_codes and Live UPI QR "
+                          "access for this merchant. No changes saved.")
     if status == payments == 401:
         return SetupError("Razorpay returned HTTP 401 on both Payments and QR APIs. "
                           "Use the active Live Key ID and API Key Secret from the same key download. "
                           "Check merchant access restrictions if the pair is correct. No changes saved.")
-    return SetupError(f"QR API HTTP {status}. Payments API HTTP {payments}. "
-                      "Check Live merchant permissions and API access restrictions. No changes saved.")
+    advice = ("Check the active Live Key ID and its API secret." if payments == 401 else
+              "Check Live merchant activation and API access with Razorpay.")
+    return SetupError(f"Payments API HTTP {payments}. {qr_status} {advice} No changes saved.")
 
 
 def request(host, method, path, headers, body=None):
@@ -82,8 +117,13 @@ def request(host, method, path, headers, body=None):
     try:
         conn.request(method, path, body=body, headers=headers)
         response = conn.getresponse()
-        if host == "api.razorpay.com" and response.status in (401, 403):
-            raise qr_denial(response.status, headers)
+        if host == "api.razorpay.com" and response.status in (400, 401, 403, 404):
+            hint = qr_bad_request_hint(response) if response.status == 400 else ""
+            # Razorpay also documents GET without the optional count filter.
+            if hint == COUNT_HINT and method == "GET" and path == QR_LIST + "?count=1":
+                print("Retrying the QR list once without the optional count parameter.")
+                return request(host, method, QR_LIST, headers)
+            raise qr_denial(response.status, headers, hint)
         if not 200 <= response.status < 300:
             raise SetupError(f"{host} returned HTTP {response.status}. Check the keys, QR access and API rollout.")
         payload = json.loads(response.read(256 * 1024))
@@ -155,7 +195,7 @@ def check_key_pair(key, secret):
     if secret.startswith(("rzp_live_", "rzp_test_", "RAZORPAY_KEY_SECRET=", '"')) or "***" in secret:
         raise SetupError("Enter the original unmasked API Key Secret only. Omit quotes and field labels.")
     token = base64.b64encode((key + ":" + secret).encode()).decode()
-    reply = request("api.razorpay.com", "GET", "/v1/payments/qr_codes?count=1",
+    reply = request("api.razorpay.com", "GET", QR_LIST + "?count=1",
                     {"Authorization": "Basic " + token, "Accept": "application/json"})
     if reply.get("entity") != "collection" or not isinstance(reply.get("items"), list):
         raise SetupError("Could not verify QR API read access.")
@@ -260,7 +300,7 @@ def main():
     print("Paste once per prompt and press Enter. Hidden input shows no characters or dots.")
     key = read_live_id()
     secret = read_secret("RAZORPAY_KEY_SECRET")
-    print("Checking Live QR access. On HTTP 401 or 403, checking Payments API status only.")
+    print("Checking Live QR access. On HTTP 400, 401, 403 or 404, also checking Payments API status.")
     check_key_pair(key, secret)
     print("QR API read access passed. Enter your separate webhook secret.")
     webhook = read_secret("RAZORPAY_WEBHOOK_SECRET")
