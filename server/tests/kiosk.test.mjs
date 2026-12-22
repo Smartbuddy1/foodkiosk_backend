@@ -628,7 +628,7 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     const headers={Authorization:"Bearer "+tokens[2]};
     const restaurantId=a.product.restaurantId;
     const project=await post("/super-admin/projects",{restaurantId,name:"Station"},"",201,headers);
-    const input={restaurantId,projectId:project.id,name:"Express",kioskCode:"desk-12",pairByCode:true,
+    const input={restaurantId,projectId:project.id,name:"Express",kioskCode:"desk-12",passcode:"0123456789",
       allProducts:false,productIds:[a.product.id]};
     const scoped=async (path,method,body,index,expected)=>{
       const r=await fetch(base+path,{method,headers:{Authorization:"Bearer "+tokens[index],"Content-Type":"application/json"},body:JSON.stringify(body)});
@@ -636,8 +636,13 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
       return expected===204 ? null : r.json();
     };
     await post("/devices",{...input,productIds:[b.product.id]},"",400,headers);
-    const setup=await post("/devices",input,"",201,headers);
-    const {kioskCode,passcode,id}=setup;
+    for (const invalid of [{ kioskCode: "" }, { passcode: "123" }, { passcode: undefined }, { passcode: "123456789A" }])
+      await post("/devices", { ...input, ...invalid }, "", 400, headers);
+    const setup=await post("/devices/register",input,"",201,headers);
+    await post("/devices/register",input,"",409,headers);
+    const {kioskCode,id}=setup;
+    const {passcode}=input;
+    assert.equal(setup.passcode, undefined);
     assert.equal(kioskCode,"DESK-12");
     assert.ok(!setup.key && !setup.setupHash);
     await post("/devices/pair",{kioskCode,passcode:"0000000000"},"",403);
@@ -675,14 +680,22 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     await post("/payments/create",payload,key,409);
     await scoped(path,"PATCH",{allProducts:false,productIds:[a.product.id]},0,204);
     assert.deepEqual((await scoped(menu,"GET",undefined,0,200)).items.map(i=>i.id),[a.product.id]);
-    const reissue=await post(path+"/passcode",{},"",200,headers);
-    await post("/devices/pair",reissue,"",409);
+    const reissue={kioskCode:"DESK-13",passcode:"0123456788"};
+    await scoped(path+"/setup","POST",reissue,0,403);
+    await post(path+"/setup",reissue,"",409,headers);
     await post("/devices/heartbeat",{issue:null},key);
-    await prisma.kiosk.update({where:{id},data:{lastSeen:null,setupExpires:new Date(0)}});
-    await post("/devices/pair",reissue,"",403);
-    const fresh=await post(path+"/passcode",{},"",200,headers);
-    const renewed=await post("/devices/pair",fresh,"");
+    await prisma.kiosk.update({where:{id},data:{lastSeen:null}});
+    const reset=await post(path+"/setup",reissue,"",200,headers);
+    assert.equal(reset.kioskCode,reissue.kioskCode);
+    assert.ok(!reset.passcode && !reset.key && !reset.setupHash);
     await post("/devices/heartbeat",{issue:null},key,403);
+    await prisma.kiosk.update({where:{id},data:{setupExpires:new Date(0)}});
+    await post("/devices/pair",reissue,"",403);
+    const fresh={...reissue,passcode:"9876543210"};
+    await post(path+"/setup",fresh,"",200,headers);
+    await post("/devices/pair",reissue,"",403);
+    const renewed=await post("/devices/pair",fresh,"");
+    await post("/devices/pair",fresh,"",403);
     await post("/devices/heartbeat",{issue:null},renewed.key);
   });
   await t.test("Project isolation, suspension and signed update checks", async()=>{
@@ -691,10 +704,11 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     const data={restaurantId,name:"North"};
     await post("/super-admin/projects",data,"",403,{Authorization:"Bearer "+tokens[0]});
     const project=await post("/super-admin/projects",data,"",201,headers);
-    const device={...data,projectId:project.id};
+    const device={...data,projectId:project.id,kioskCode:"NORTH-ONE",passcode:"1234567890"};
     await post("/devices",data,"",400,headers);
     await post("/devices",{...device,restaurantId:b.product.restaurantId},"",400,headers);
-    const paired=await post("/devices",device,"",201,headers);
+    const registration=await post("/devices",device,"",201,headers);
+    const paired={...registration,...await post("/devices/pair",device,"")};
     await post("/devices/heartbeat",version,paired.key);
     const url=base+"/super-admin/projects/"+project.id;
     assert.equal((await fetch(url,{method:"DELETE",headers})).status,409);

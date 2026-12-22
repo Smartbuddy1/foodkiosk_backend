@@ -114,8 +114,8 @@ For the shared site, use the public webhook endpoint
 `https://aaryainnovtech.com/foodkiosk/api/payments/webhook`. The proxy forwards
 it to `/api/payments/webhook`. Select `payment.captured`, `payment.failed` and `order.paid` in Live mode.
 `qr_code.credited` is optional. UPI captures are matched to the Razorpay order or standalone QR
-on the server and the kiosk continues checking the gateway while waiting. The Windows setup wizard accepts
-the site URL and uses its API proxy when the API field is blank.
+on the server and the kiosk continues checking the gateway while waiting. The 1.2.1 Windows pilot uses
+the existing Food website and API proxy automatically.
 
 ## Updates
 
@@ -156,8 +156,10 @@ an active client and matching active project. Suspend existing clients and
 disable previously used kiosks to preserve history.
 
 See [Kiosk 1.2 rollout](deploy/backend/KIOSK-1.2.md) before deploying shop branding,
-inactivity, kiosk ID and passcode setup, or product selection. The current
-admin requests a one-time setup passcode. Legacy clients retain the key flow.
+inactivity, kiosk ID and passcode setup, or product selection. In 1.2.1 Super Admin
+chooses the kiosk ID and 10-digit passcode. The setup response omits secrets.
+Deploy the API before the matching admin. Already paired agents keep working
+until an operator explicitly replaces their credentials.
 
 ## Optional signed release notices
 

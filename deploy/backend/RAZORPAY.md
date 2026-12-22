@@ -225,11 +225,11 @@ Dashboard registration and a real capture still need an operator check.
 
 Create or update the Live webhook from step 1. Verify the URL, events and secret.
 
-1. Use the Windows Food Kiosk Pilot and the installed receipt printer. Enter
-   `https://aaryainnovtech.com/foodkiosk/` as the site. Leave the API field
-   blank for the current proxy. Use the kiosk ID and one-time passcode from
-   Super Admin for a new Windows 1.2.0 pilot. Preserve the existing device
-   profile on upgrade. Verify the agent version before restricting products.
+1. Use the Windows Food Kiosk Pilot and the installed receipt printer.
+   For a new Windows 1.2.1 pilot, enter only the kiosk ID and 10-digit
+   passcode chosen by Super Admin. The site and API proxy are automatic.
+   Preserve the existing profile on upgrade. Verify the agent version
+   before restricting products.
 2. Verify the assigned restaurant, printer and menu. Review an order.
    The kiosk has no coupon, card, cash or simulated payment option. It should
    show the server's exact INR amount. In `checkout_qr`, expect a Razorpay

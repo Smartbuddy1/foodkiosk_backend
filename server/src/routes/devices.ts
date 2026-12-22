@@ -13,7 +13,7 @@ import {
   checkAssignment,
   codeSchema,
   newPasscode,
-  publicCode,
+  passcodeSchema,
 } from "./profiles.js";
 
 export const devicesRouter = Router();
@@ -87,15 +87,15 @@ devicesRouter.get(
   }),
 );
 devicesRouter.post(
-  "/",
+  ["/", "/register"],
   authenticate,
   authorize("super_admin"),
   asyncHandler(async (req, res) => {
     const data = z
       .object({
         restaurantId: z.string().uuid(),
-        pairByCode: z.boolean().optional(),
-        kioskCode: codeSchema.optional(),
+        kioskCode: codeSchema,
+        passcode: passcodeSchema,
         ...assignment,
         branch: z.string().trim().max(100).optional(),
         projectId: z.string().uuid(),
@@ -103,46 +103,21 @@ devicesRouter.post(
       })
       .parse(req.body);
     await requireProject(data.restaurantId, data.projectId);
-    const key = randomBytes(32).toString("hex");
-    const { pairByCode, kioskCode, ...fields } = data;
+    const { passcode, ...fields } = data;
     await checkAssignment(data.restaurantId, fields);
-    const setup = pairByCode ? await newPasscode() : null;
-    const kiosk = await prisma.$transaction(async (db) => {
-      const created = await db.kiosk.create({
-        data: {
-          ...fields,
-          keyHash: hash(key),
-          setupHash: setup?.setupHash,
-          setupExpires: setup?.setupExpires,
-        },
-      });
-      let code = kioskCode || publicCode(created.number);
-      if (
-        !kioskCode &&
-        (await db.kiosk.findUnique({
-          where: { kioskCode: code },
-          select: { id: true },
-        }))
-      )
-        code += "-" + randomBytes(3).toString("hex").toUpperCase();
-      return db.kiosk.update({
-        where: { id: created.id },
-        data: { kioskCode: code },
-      });
+    const setup = await newPasscode(passcode);
+    const kiosk = await prisma.kiosk.create({
+      data: {
+        ...fields,
+        ...setup,
+        // No usable device key exists until the Windows app redeems the passcode.
+        keyHash: randomBytes(32).toString("hex"),
+      },
+      select: { id: true, kioskCode: true },
     });
-    res
-      .set("Cache-Control", "no-store")
-      .status(201)
-      .json(
-        setup
-          ? {
-              id: kiosk.id,
-              kioskCode: kiosk.kioskCode,
-              passcode: setup.passcode,
-              expiresAt: setup.setupExpires,
-            }
-          : { id: kiosk.id, key },
-      );
+    res.set("Cache-Control", "no-store").status(201).json({
+      ...kiosk, expiresAt: setup.setupExpires,
+    });
   }),
 );
 async function requireProject(restaurantId: string, id: string) {

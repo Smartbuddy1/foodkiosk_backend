@@ -1,6 +1,6 @@
 import { Router, type Request } from "express";
 import bcrypt from "bcryptjs";
-import { createHash, randomBytes, randomInt } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { prisma } from "../config/prisma.js";
 import { authenticate, authorize } from "../middleware/auth.js";
@@ -71,12 +71,9 @@ export const codeSchema = z
     /^[A-Z0-9][A-Z0-9_-]{2,31}$/,
     "Use 3 to 32 letters, digits, hyphens or underscores.",
   );
-export const publicCode = (number: number) =>
-  "KIOSK-" + String(number).padStart(2, "0");
-export async function newPasscode() {
-  const passcode = String(randomInt(1_000_000_000, 10_000_000_000));
+export const passcodeSchema = z.string().trim().regex(/^\d{10}$/, "Use a 10-digit kiosk passcode.");
+export async function newPasscode(passcode: string) {
   return {
-    passcode,
     setupHash: await bcrypt.hash(passcode, 10),
     setupExpires: new Date(Date.now() + 86400000),
   };
@@ -154,22 +151,42 @@ profiles.post(
 );
 
 profiles.post(
-  "/:id/passcode",
+  ["/:id/passcode", "/:id/setup"],
   authenticate,
   authorize("super_admin"),
   asyncHandler(async (req, res) => {
-    const { passcode, ...setup } = await newPasscode();
+    const { kioskCode, passcode } = z.object({
+      kioskCode: codeSchema, passcode: passcodeSchema,
+    }).strict().parse(req.body);
     const id = req.params.id;
-    const kiosk = await prisma.kiosk.findUniqueOrThrow({
-      where: { id },
-      select: { number: true, kioskCode: true },
+    const setup = await newPasscode(passcode);
+    // Changing setup credentials revokes the previous machine immediately.
+    // Keep the existing credentials intact if any order still needs the device.
+    await prisma.$transaction(async db => {
+      const changed = await db.kiosk.updateMany({
+        where: {
+          id,
+          OR: [{ lastSeen: null }, { lastSeen: { lt: new Date(Date.now() - 30000) } }],
+        },
+        data: {
+          kioskCode, ...setup, keyHash: randomBytes(32).toString("hex"),
+          lastSeen: null, agentVersion: null, issue: "Printer issue",
+        },
+      });
+      if (!changed.count)
+        throw new AppError(409, "Close the previous kiosk for 30 seconds before setting a new passcode.");
+      const busy = await db.order.findFirst({
+        where: { kioskId: id, OR: [
+          { paymentStatus: "PENDING" }, { paymentStatus: "PAID", printedAt: null },
+        ] },
+        select: { id: true },
+      });
+      if (busy) throw new AppError(409, "Finish the pending payment or print the receipt before resetting.");
     });
-    const kioskCode = kiosk.kioskCode || publicCode(kiosk.number);
-    await prisma.kiosk.update({ where: { id }, data: { kioskCode, ...setup } });
     await logActivity(req.user, "kiosk.setup-issued", { kioskId: id });
     res
       .set("Cache-Control", "no-store")
-      .json({ kioskCode, passcode, expiresAt: setup.setupExpires });
+      .json({ kioskCode, expiresAt: setup.setupExpires });
   }),
 );
 
@@ -180,10 +197,7 @@ profiles.post(
     const { kioskCode, passcode } = z
       .object({
         kioskCode: codeSchema,
-        passcode: z
-          .string()
-          .trim()
-          .regex(/^\d{10}$/),
+        passcode: passcodeSchema,
       })
       .parse(req.body);
     const denied = new AppError(
@@ -198,7 +212,7 @@ profiles.post(
       !(await bcrypt.compare(passcode, kiosk.setupHash))
     )
       throw denied;
-    // Exchange once. Issuing a passcode alone never disconnects the current agent.
+    // Concurrent redemptions must only install one device key.
     const key = randomBytes(32).toString("hex");
     await prisma.$transaction(async (db) => {
       const changed = await db.kiosk.updateMany({
