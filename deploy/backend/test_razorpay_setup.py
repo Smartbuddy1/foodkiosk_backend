@@ -92,6 +92,51 @@ class RuntimeEnvTests(unittest.TestCase):
         self.runtime.write_bytes(saved.encode())
         return saved.encode()
 
+    def test_route_or_id_error_checks_both_qr_list_forms_without_writing(self):
+        original = self.save_repeated() + b"RAZORPAY_FLOW=checkout_qr\n"
+        self.runtime.write_bytes(original)
+        for description, label in [("The requested URL was not found on the server.", "missing route"),
+                                   ("The id provided does not exist", "missing ID")]:
+            with self.subTest(label=label), patch.object(setup.http.client, "HTTPSConnection") as client, \
+                 patch.object(setup.sys, "argv", ["setup-razorpay.py", "check-qr"]), \
+                 patch("builtins.print") as output:
+                first, plain, payments = Mock(status=400), Mock(status=400), Mock(status=200)
+                first.read.return_value = plain.read.return_value = json.dumps({"error": {
+                    "description": description + " " + self.values["RAZORPAY_KEY_SECRET"],
+                    "metadata": self.values}}).encode()
+                client.return_value.getresponse.side_effect = [first, plain, payments]
+                with self.assertRaisesRegex(setup.SetupError, "Payments API OK") as exc:
+                    setup.main()
+                requests = client.return_value.request.call_args_list
+                self.assertEqual([req.args for req in requests], [
+                    ("GET", "/v1/payments/qr_codes?count=1"), ("GET", "/v1/payments/qr_codes"),
+                    ("GET", "/v1/payments?count=1")])
+                self.assertEqual([req.kwargs["headers"] for req in requests], [requests[0].kwargs["headers"]] * 3)
+                payments.read.assert_not_called()
+                self.assertEqual(self.runtime.read_bytes(), original)
+                result = str(output.call_args_list) + str(exc.exception)
+                self.assertIn(label, str(exc.exception))
+                self.assertIn("UTC", result)
+                self.assertIn("GET /v1/payments/qr_codes?count=1", result)
+                for value in (*self.values.values(), requests[0].kwargs["headers"]["Authorization"]):
+                    self.assertNotIn(value, result)
+
+    def test_plain_list_must_return_a_collection_after_route_error(self):
+        original = self.save_repeated()
+        for reply in ({"entity": "collection", "items": []}, {"entity": "payment", "id": "private"}):
+            with self.subTest(entity=reply["entity"]), patch.object(setup.http.client, "HTTPSConnection") as client:
+                first, plain = Mock(status=400), Mock(status=200)
+                first.read.return_value = b'{"error":{"description":"The id provided does not exist"}}'
+                plain.read.return_value = json.dumps(reply).encode()
+                client.return_value.getresponse.side_effect = [first, plain]
+                if reply["entity"] == "collection":
+                    self.run_action("check-qr")
+                else:
+                    with self.assertRaisesRegex(setup.SetupError, "Could not verify QR API read access"):
+                        self.run_action("check-qr")
+                self.assertEqual(client.return_value.request.call_count, 2)
+                self.assertEqual(self.runtime.read_bytes(), original)
+
     def test_review_applies_only_confirmed_choices_and_keeps_backup(self):
         original = self.save_repeated(*setup.KEYS)
         with patch("builtins.input", side_effect=["1", "1", "2"]) as answers, \

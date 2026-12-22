@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import warnings
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -23,6 +24,8 @@ KEYS = ("RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET")
 FIELDS = ("PAYMENTS_ENABLED",) + KEYS
 QR_LIST = "/v1/payments/qr_codes"
 COUNT_HINT = "QR response mentions the count parameter."
+ROUTE_HINT = "QR response reports a missing route."
+ID_HINT = "QR response reports a missing ID on the list endpoint."
 
 
 class SetupError(Exception):
@@ -72,8 +75,10 @@ def qr_bad_request_hint(response):
                       if isinstance(error.get(k), str)).lower().replace("_", " ")
     if "authentication" in detail or ("invalid" in detail and ("api key" in detail or "api secret" in detail)):
         return "QR response mentions authentication."
-    if "url was not found" in detail or "id provided does not exist" in detail:
-        return "QR response reports a missing route or ID."
+    if "url was not found" in detail:
+        return ROUTE_HINT
+    if "id provided does not exist" in detail:
+        return ID_HINT
     if "kyc" in detail or ("not activated" in detail and "qr" not in detail):
         return "QR response mentions account activation or KYC."
     if any(term in detail for term in ("not enabled", "not activated", "not allowed", "not authorised",
@@ -122,8 +127,10 @@ def request(host, method, path, headers, body=None):
         if host == "api.razorpay.com" and response.status in (400, 401, 403, 404):
             hint = qr_bad_request_hint(response) if response.status == 400 else ""
             # Razorpay also documents GET without the optional count filter.
-            if hint == COUNT_HINT and method == "GET" and path == QR_LIST + "?count=1":
-                print("Retrying the QR list once without the optional count parameter.")
+            if (method == "GET" and path == QR_LIST + "?count=1" and
+                    hint in (COUNT_HINT, ROUTE_HINT, ID_HINT)):
+                print(f"GET {path} returned HTTP 400. {hint}")
+                print(f"Retrying GET {QR_LIST} once without query parameters.")
                 return request(host, method, QR_LIST, headers)
             raise qr_denial(response.status, headers, hint)
         if not 200 <= response.status < 300:
@@ -394,6 +401,7 @@ def main():
         raise SetupError("Select the existing API runtime file, not a template.")
     print("Backend runtime file:", target)
     if args.action == "check-qr":
+        print(datetime.now(timezone.utc).strftime("Live QR read check at %Y-%m-%d %H:%M:%S UTC"))
         check_key_pair(read_field(contents, "RAZORPAY_KEY_ID"), read_field(contents, "RAZORPAY_KEY_SECRET"))
         print("QR READ OK. No settings changed. Confirm QR creation separately on an installed kiosk.")
         return

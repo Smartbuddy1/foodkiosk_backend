@@ -146,7 +146,12 @@ twice. Both methods use the same backend file.
 
 A QR HTTP 400 can have several causes. The tool maps known error details to
 fixed messages and never prints a raw response. If the error mentions the
-optional `count` filter, it retries the documented QR list once without that filter.
+optional `count` filter, a missing route or a missing ID, the tool retries
+[the QR list](https://razorpay.com/docs/api/qr-codes/fetch-all/) once without
+query parameters. Both requests use the same Live credentials. A list request
+does not include a QR ID. A missing ID response alone cannot establish whether
+the merchant has access. Share the UTC time, paths and status codes with
+support. Keep the keys, webhook secret and payment data private.
 
 When the QR check fails with HTTP 400, 401, 403 or 404, the tool checks the
 same credentials once against the [Payments API](https://razorpay.com/docs/api/payments/fetch-all-payments/).
