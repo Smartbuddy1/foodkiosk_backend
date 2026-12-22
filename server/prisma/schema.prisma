@@ -272,11 +272,23 @@ model Kiosk {
   name String
   keyHash String @unique
   agentVersion String?
+  rcHash String? @map("rc_hash")
   updateStatus String?
   lastSeen DateTime?
   issue String?
   enabled Boolean @default(true)
   @@map("kiosks")
+}
+
+model RcRelease {
+  version String @id
+  fromVersion String @map("from_version")
+  baseHash String @map("base_hash")
+  hash String
+  notes String
+  artifact String @db.Text
+  checks UpdateCheck[]
+  @@map("rc_releases")
 }
 
 model UpdateCheck {
@@ -286,6 +298,9 @@ model UpdateCheck {
   version String
   requestedAt DateTime @default(now()) @map("requested_at")
   status String @default("Queued")
+  rcVersion String? @map("rc_version")
+  rcRelease RcRelease? @relation(fields:[rcVersion], references:[version], onDelete:Restrict)
+  @@index([rcVersion])
   @@index([kioskId, status])
   @@map("update_checks")
 }

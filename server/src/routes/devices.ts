@@ -1,4 +1,5 @@
 import { logActivity } from "../services/auditService.js";
+import { mountRc } from "./rc.js";
 import { Router, type Request } from "express";
 import { createHash, randomBytes, createPublicKey, verify } from "node:crypto";
 import { z } from "zod";
@@ -18,6 +19,7 @@ import {
 
 export const devicesRouter = Router();
 devicesRouter.use(profiles);
+mountRc(devicesRouter, device);
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
 export async function device(req: Request) {
@@ -61,6 +63,7 @@ devicesRouter.get(
         enabled: true,
         restaurantId: true,
         agentVersion: true,
+        rcHash: true,
         updateStatus: true,
         lastSeen: true,
         issue: true,
@@ -210,11 +213,18 @@ devicesRouter.get(
   authenticate,
   authorize("super_admin"),
   asyncHandler(async (_req, res) => {
-    const history = await prisma.updateCheck.findMany({
-      orderBy: { id: "desc" },
-      take: 100,
-    });
-    res.json({ history, canPublish: !!releaseKey() });
+    const pending = ["Offered", "Ready", "Paused", "Applying"];
+    const include = {rcRelease:{select:{fromVersion:true,notes:true}}};
+    const [open,recent] = await prisma.$transaction([
+      prisma.updateCheck.findMany({
+        where:{status:{in:pending}},include,orderBy:{id:"desc"},
+      }),
+      prisma.updateCheck.findMany({
+        where:{status:{notIn:pending}},include,orderBy:{id:"desc"},take:100,
+      }),
+    ]);
+    const history=[...open,...recent];
+    res.json({ history, canPublish: !!releaseKey(), rcEnabled: true });
   }),
 );
 
@@ -262,6 +272,7 @@ devicesRouter.post(
           id: { in: ids },
           ...eligible,
           agentVersion: { not: null },
+          rcHash: null,
           NOT: { updateStatus: "Development" },
         },
         data: { updateStatus: "Check requested" },
@@ -272,7 +283,7 @@ devicesRouter.post(
           "Refresh and select eligible production kiosks.",
         );
       await db.updateCheck.updateMany({
-        where: { kioskId: { in: ids }, status: { in: ["Queued", "Checking"] } },
+        where: { kioskId: { in: ids }, rcVersion:null, status: { in: ["Queued", "Checking"] } },
         data: { status: "Superseded" },
       });
       await db.updateCheck.createMany({
@@ -334,7 +345,7 @@ devicesRouter.post(
     });
     if (updated.count && req.body.agentVersion) {
       const latest = await prisma.updateCheck.findFirst({
-        where: { kioskId: kiosk.id, status: { in: ["Queued", "Checking"] } },
+        where: { kioskId: kiosk.id, rcVersion:null, status: { in: ["Queued", "Checking"] } },
         orderBy: { id: "desc" },
       });
       if (latest) {

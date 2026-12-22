@@ -170,11 +170,15 @@ profiles.post(
         },
         data: {
           kioskCode, ...setup, keyHash: randomBytes(32).toString("hex"),
-          lastSeen: null, agentVersion: null, issue: "Printer issue",
+          lastSeen: null, agentVersion: null, rcHash:null, issue: "Printer issue",
         },
       });
       if (!changed.count)
         throw new AppError(409, "Close the previous kiosk for 30 seconds before setting a new passcode.");
+      await db.updateCheck.updateMany({
+        where:{kioskId:id,rcVersion:{not:null},status:{in:["Offered","Ready","Paused","Applying"]}},
+        data:{status:"Cancelled"},
+      });
       const busy = await db.order.findFirst({
         where: { kioskId: id, OR: [
           { paymentStatus: "PENDING" }, { paymentStatus: "PAID", printedAt: null },
@@ -240,6 +244,7 @@ profiles.post(
           issue: "Printer issue",
           lastSeen: null,
           agentVersion: null,
+          rcHash: null,
         },
       });
       if (!changed.count)

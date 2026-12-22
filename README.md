@@ -161,9 +161,30 @@ chooses the kiosk ID and 10-digit passcode. The setup response omits secrets.
 Deploy the API before the matching admin. Already paired agents keep working
 until an operator explicitly replaces their credentials.
 
-## Optional signed release notices
+## Managed Food RC application updates
 
-The Windows agent uses its own configured HTTPS feed and verifies the Windows
+Deploy this API first. The compose startup runs Prisma migration
+`202612220001_rc_releases`. It adds kiosk file hashes, signed release storage
+and per-kiosk rollout tracking in the existing Food database. No new environment
+variables are needed. Back up the database before the deployment.
+
+The installer and API pin the same Food RC signing public key. The private
+signing key stays on the release workstation. Only Super Admin can publish
+or manage a rollout. The API and kiosk verify the signed application bundle,
+including the target version and source digest. Selected devices poll through
+the existing HTTPS API using their paired device key. The agent checks the
+welcome screen, printer, payments and outstanding receipts before restart.
+
+Install 1.2.3-rc.1 once on older pilots, then choose the next signed
+`.foodrelease` in **Super Admin > Kiosk Updates**. Test one device and check
+for Installed before adding other devices. Pause, resume or cancel before
+Applying. A failed trial reports Rolled back. Keep API and kiosk copies of
+`rc-protocol.cjs` identical. Application releases exclude the updater,
+dependencies, native binaries, system settings and device credentials.
+
+## Optional signed Windows feed notices for the separate production agent
+
+The separate Windows production agent uses its configured HTTPS feed and verifies the Windows
 installer signature. The portal can request an immediate feed check from
 selected agents. All packaged agents also check at startup and hourly. This
 feature does not restrict distribution of the feed to selected machines.
