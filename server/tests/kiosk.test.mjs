@@ -361,6 +361,127 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     });
     tokens.push(signAccessToken({ ...user, role: user.role.toLowerCase() }));
   }
+  await t.test(
+    "Super Admin can create missing client logins and reset only the selected client's admin",
+    async () => {
+      const headers = { Authorization: "Bearer " + tokens[2] };
+      const client = await prisma.restaurant.create({
+        data: { name: "Existing cafe" },
+      });
+      const admin = {
+        name: "Cafe manager",
+        email: "cafe.owner@example.invalid",
+        password: randomUUID(),
+      };
+      const edit = async (id, changes, status, token = tokens[2]) => {
+        const result = await fetch(base + "/super-admin/restaurants/" + id, {
+          method: "PUT",
+          headers: {
+            Authorization: "Bearer " + token,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(changes),
+        });
+        assert.equal(result.status, status);
+        const data = await result.json();
+        assert(!JSON.stringify(data).includes("passwordHash"));
+        return data;
+      };
+      const login = (password, status = 200) =>
+        post(
+          "/auth/login",
+          { email: admin.email.toUpperCase(), password },
+          "",
+          status,
+        );
+      const me = async (token) =>
+        (
+          await fetch(base + "/auth/me", {
+            headers: { Authorization: "Bearer " + token },
+          })
+        ).status;
+      await edit(client.id, { admin }, 403, tokens[0]);
+      await edit(client.id, { admin: { ...admin, password: undefined } }, 400);
+      await edit(client.id, { admin: { ...admin, password: "     x" } }, 400);
+      await edit(
+        client.id,
+        { admin: { ...admin, password: "é".repeat(37) } },
+        400,
+      );
+      assert.equal((await edit(client.id, { admin }, 200)).passwordSaved, true);
+      const first = await login(admin.password);
+      assert.equal(first.user.role, "admin");
+      assert.equal(first.user.restaurantId, client.id);
+      await edit(
+        client.id,
+        { admin: { ...admin, email: "other@example.invalid" } },
+        409,
+      );
+      const account = {
+        id: first.user.id,
+        name: admin.name,
+        email: admin.email,
+      };
+      await edit(client.id, { name: "Rebranded cafe", admin: account }, 200);
+      assert.equal(await me(first.token), 200);
+      const newPassword = randomUUID();
+      const reset = { admin: { id: account.id, password: newPassword } };
+      await edit(a.product.restaurantId, reset, 404);
+      assert.equal(await me(first.token), 200);
+      assert.equal((await edit(client.id, reset, 200)).passwordSaved, true);
+      assert.equal(await me(first.token), 401);
+      await login(admin.password, 401);
+      assert.equal((await login(newPassword)).user.id, account.id);
+      const userCount = await prisma.user.count({
+        where: { restaurantId: client.id },
+      });
+      assert.equal(userCount, 1);
+      const restaurant = (
+        await post(
+          "/super-admin/restaurants",
+          {
+            restaurant: { name: "New cafe" },
+            admin: { ...admin, email: "second@example.invalid" },
+          },
+          "",
+          201,
+          headers,
+        )
+      ).restaurant;
+      assert.equal(restaurant.users[0].email, "second@example.invalid");
+      assert(!JSON.stringify(restaurant).includes("passwordHash"));
+      await edit(
+        client.id,
+        {
+          name: "Do not save",
+          admin: { ...account, email: restaurant.users[0].email },
+        },
+        409,
+      );
+      assert.equal(
+        (
+          await prisma.restaurant.findUniqueOrThrow({
+            where: { id: client.id },
+          })
+        ).name,
+        "Rebranded cafe",
+      );
+      await edit(
+        client.id,
+        { isActive: false, sessionSeconds: 120, kioskHeading: "Garden" },
+        200,
+      );
+      const suspended = await edit(
+        client.id,
+        { admin: { ...account, password: admin.password } },
+        200,
+      );
+      assert.equal(suspended.restaurant.isActive, false);
+      assert.equal(suspended.restaurant.sessionSeconds, 120);
+      assert.equal(suspended.restaurant.kioskHeading, "Garden");
+      await login(admin.password, 403);
+    },
+  );
   await prisma.order.update({
     where: { id: order.id },
     data: { createdAt: new Date("2026-03-31T18:30:00Z") },

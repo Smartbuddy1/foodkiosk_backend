@@ -18,7 +18,11 @@ authRouter.post(
   "/login",
   asyncHandler(async (req, res) => {
     const input = loginSchema.parse(req.body);
-    const user = await prisma.user.findUnique({ where: { email: input.email } });
+    const email = input.email.toLowerCase();
+    const exact = await prisma.user.findUnique({ where: { email: input.email } });
+    const user = exact ?? (email !== input.email
+      ? await prisma.user.findUnique({ where: { email } })
+      : null);
     if (!user) throw new AppError(401, "Invalid email or password");
 
     const isValid = await bcrypt.compare(input.password, user.passwordHash);

@@ -4,7 +4,8 @@ import {
   startOfIndiaDay,
   dayMs,
 } from "../utils/indiaTime.js";
-import { disconnectRestaurant } from "../config/socket.js";
+import { disconnectAccount, disconnectRestaurant } from "../config/socket.js";
+import { logActivity } from "../services/auditService.js";
 import { Router } from "express";
 import { z } from "zod";
 import bcrypt from "bcryptjs";
@@ -25,11 +26,30 @@ const restaurantSchema = z.object({
   isActive: z.boolean().default(true),
 });
 
+const adminPassword = z
+  .string()
+  .min(6)
+  .max(72)
+  .refine(
+    (value) => value.trim().length >= 6 && Buffer.byteLength(value) <= 72,
+    "Use at least 6 characters and up to 72 bytes.",
+  );
 const adminUserSchema = z.object({
-  name: z.string().min(2),
+  name: z.string().trim().min(2),
   email: z.string().trim().toLowerCase().email(),
-  password: z.string().min(6).max(72),
+  password: adminPassword,
 });
+const adminId = z.number().int().positive();
+const editAdminSchema = adminUserSchema
+  .extend({
+    id: adminId.optional(),
+    password: adminPassword.optional(),
+  })
+  .strict()
+  .refine((admin) => admin.id !== undefined || !!admin.password, {
+    message: "Set a password to create the client login.",
+  })
+  .or(z.object({ id: adminId, password: adminPassword }).strict());
 
 // GET all restaurants
 superAdminRouter.get(
@@ -45,6 +65,7 @@ superAdminRouter.get(
         _count: { select: { kiosks: true, menuItems: true } },
         users: {
           where: { role: "ADMIN" },
+          orderBy: { id: "asc" },
           select: { id: true, name: true, email: true, createdAt: true },
         },
       },
@@ -88,7 +109,7 @@ superAdminRouter.post(
     const restaurantInput = restaurantSchema.parse(req.body.restaurant);
     const adminInput = adminUserSchema.parse(req.body.admin);
 
-    const passwordHash = await bcrypt.hash(adminInput.password, 10);
+    const passwordHash = await bcrypt.hash(adminInput.password, 12);
 
     const restaurant = await prisma.restaurant.create({
       data: {
@@ -110,6 +131,10 @@ superAdminRouter.post(
       },
     });
 
+    await logActivity(req.user, "client.admin-created", {
+      restaurantId: restaurant.id,
+      userId: restaurant.users[0].id,
+    });
     res.status(201).json({ restaurant });
   }),
 );
@@ -122,22 +147,76 @@ superAdminRouter.put(
     const { admin, ...data } = restaurantSchema
       .partial()
       .extend({
-        admin: adminUserSchema
-          .omit({ password: true })
-          .extend({ id: z.number().int() })
-          .optional(),
+        admin: editAdminSchema.optional(),
       })
       .parse(req.body);
-    const restaurant = await prisma.$transaction(async (db) => {
-      if (admin)
-        await db.user.update({
-          where: { id: admin.id, restaurantId: req.params.id, role: "ADMIN" },
-          data: { name: admin.name, email: admin.email },
+    const passwordHash = admin?.password
+      ? await bcrypt.hash(admin.password, 12)
+      : undefined;
+    const restaurantId = req.params.id;
+    const result = await prisma.$transaction(async (db) => {
+      // Lock even on login-only requests, where the profile patch is empty.
+      if (admin && admin.id === undefined) {
+        await db.$queryRaw`SELECT id FROM restaurants WHERE id = ${restaurantId} FOR UPDATE`;
+      }
+      const restaurant = Object.keys(data).length
+        ? await db.restaurant.update({ where: { id: restaurantId }, data })
+        : await db.restaurant.findUniqueOrThrow({
+            where: { id: restaurantId },
+          });
+      if (!admin) return { restaurant };
+      if (admin.id === undefined) {
+        if (!passwordHash || !("email" in admin))
+          throw new AppError(400, "Enter the admin name, email and password.");
+        const { name, email } = admin;
+        const existing = await db.user.findFirst({
+          where: { restaurantId, role: "ADMIN" },
+          select: { id: true },
         });
-      return db.restaurant.update({ where: { id: req.params.id }, data });
+        if (existing)
+          throw new AppError(
+            409,
+            "This client already has a login. Refresh Clients and edit the existing admin.",
+          );
+        const user = await db.user.create({
+          data: { restaurantId, role: "ADMIN", name, email, passwordHash },
+          select: { id: true },
+        });
+        return { restaurant, userId: user.id, created: true };
+      }
+      const where = { id: admin.id, restaurantId, role: "ADMIN" as const };
+      // A password reset must not overwrite a concurrent profile edit.
+      const profile =
+        "email" in admin ? { name: admin.name, email: admin.email } : {};
+      const revoke =
+        !!passwordHash ||
+        (await db.user.findUniqueOrThrow({ where, select: { email: true } }))
+          .email !== profile.email;
+      await db.user.update({
+        where,
+        data: {
+          ...profile,
+          passwordHash,
+          sessionVersion: revoke ? { increment: 1 } : undefined,
+        },
+        select: { id: true },
+      });
+      return { restaurant, userId: admin.id, revoke };
     });
-    if (!restaurant.isActive || admin) disconnectRestaurant(restaurant.id);
-    res.json({ restaurant });
+    if (!result.restaurant.isActive) disconnectRestaurant(restaurantId);
+    if (result.revoke && result.userId) disconnectAccount(result.userId);
+    if (result.created || result.revoke) {
+      await logActivity(
+        req.user,
+        result.created
+          ? "client.admin-created"
+          : passwordHash
+            ? "client.admin-password-reset"
+            : "client.admin-email-changed",
+        { restaurantId, userId: result.userId },
+      );
+    }
+    res.json({ restaurant: result.restaurant, passwordSaved: !!passwordHash });
   }),
 );
 
