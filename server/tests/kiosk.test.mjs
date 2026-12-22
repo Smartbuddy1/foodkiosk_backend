@@ -165,10 +165,10 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
       };
       assert.deepEqual(await post("/payments/quote", lunch, a.key), {
         subtotal: 200,
-        tax: 10,
+        tax: 0,
         discount: 0,
-        packagingCharge: 10,
-        total: 220,
+        packagingCharge: 0,
+        total: 200,
       });
       await post(
         "/payments/quote",
@@ -212,7 +212,7 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
         placeOrderSchema.parse({ ...lunch, restaurantId: a.product.restaurantId, promoCode: "LUNCH" }),
         { kioskId: kiosk.id });
       const attempt = await issueQr(legacy);
-      assert.equal(attempt.amount, 20000);
+      assert.equal(attempt.amount, 18000);
       assert.equal(await usage(), 1);
       await post("/payments/create", { ...lunch, promoCode: "LUNCH" }, a.key, 400);
       for (let i = 0; i < 2; i++)
@@ -240,12 +240,19 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     "closed",
   );
 
-  const checkout = await create();
+  const beforeChangedPrice = await prisma.order.count();
+  await post("/payments/create", { ...payload, expectedAmount: 9999 }, a.key, 409);
+  assert.equal(await prisma.order.count(), beforeChangedPrice);
+  const checkout = await post("/payments/create", { ...payload, expectedAmount: 10000 }, a.key);
+  assert.equal(checkout.checkoutKeyId, undefined);
+  const savedPrice = await prisma.order.findUniqueOrThrow({ where: { razorpayQrId: checkout.id } });
+  assert.deepEqual([savedPrice.tax, savedPrice.packagingCharge, savedPrice.total].map(Number), [0,0,100]);
+
   assert.equal(qr.type, "upi_qr");
   assert.equal(qr.usage, "single_use");
   assert.equal(qr.fixed_amount, true);
-  assert.equal(qr.payment_amount, 10500);
-  assert.equal(checkout.amount, 10500);
+  assert.equal(qr.payment_amount, 10000);
+  assert.equal(checkout.amount, 10000);
   assert.equal(checkout.imageUrl, qr.image_url);
   assert.ok(checkout.expiresAt > Date.now() + 120000);
   const query = { id: checkout.id };
@@ -255,7 +262,7 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
   await post("/payments/qr-cancel", query, b.key, 404);
   const payment = {
     id: "pay_fixture",
-    amount: 10500,
+    amount: 10000,
     currency: "INR",
     status: "captured",
     method: "upi",
@@ -516,7 +523,7 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     (await post("/devices/heartbeat", version, a.key)).checkForUpdate,
     false,
   );
-  assert.equal(daily.summary.revenue, 105);
+  assert.equal(daily.summary.revenue, 100);
   assert.equal((await report(0, "&method=UPI")).count, 1);
   assert.equal((await report(0, "&method=CARD")).count, 0);
   assert.equal(daily.rows[0].IST, "2026-04-01 00:00:00");
@@ -524,7 +531,7 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
   await report(1, "&clientId=" + a.product.restaurantId, 403);
   await report(1, "&kioskId=" + daily.kiosks[0].id, 403);
   assert.equal((await report(2, "&view=dishes&download=1")).rows[0].Gross, 100);
-  assert.equal((await report(2, "&view=analytics")).trend[0].value, 105);
+  assert.equal((await report(2, "&view=analytics")).trend[0].value, 100);
   assert.equal(
     (await report(2, "&clientId=" + b.product.restaurantId)).count,
     0,
@@ -925,7 +932,7 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     }
     assert.equal((await fetch(base+"/devices/"+paired.id,{method:"DELETE",headers})).status,409);
   });
-  await t.test("Desktop checkout QR only settles captured UPI for the paired device and exact server amount", async () => {
+  await t.test("No new Checkout forms, but previously issued orders can still settle", async () => {
     const { env } = await import("../dist/config/env.js");
     const key = randomUUID();
     const restaurant = await prisma.restaurant.create({
@@ -941,29 +948,27 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     }});
     env.RAZORPAY_FLOW = "checkout_qr";
     const input = { ...payload, items: [{ menuItemId: product.id, quantity: 1 }] };
-    const order = () => post("/payments/create", { ...input, checkoutQr: true, amount: 1 }, key);
+    let created = 0;
+    const order = async () => {
+      const id = "order_Food" + ++created;
+      const device = await prisma.kiosk.findFirstOrThrow({where:{restaurantId:restaurant.id}});
+      await prisma.order.create({data:{
+        restaurantId: restaurant.id, kioskId:device.id, tokenNumber:created,
+        orderType:"DINE_IN", subtotal:100, tax:0, total:100, paymentMethod:"UPI",
+        razorpayOrderId:id, qrExpiresAt:new Date(Date.now()+180000),
+      }});
+      return {id};
+    };
     const ticket = async () => (await post("/devices/heartbeat", {issue:null}, key)).ticket;
     const state = (id, action = "qr-status") => post("/payments/" + action, { id }, key);
     const capture = (id) => ({ ...payment, order_id: id, id: "pay_" + id });
-    let created = 0;
     let list = [];
-    const forbidden = () => { throw Error("Direct QR must not be used"); };
-    razorpay.qrCode.create = razorpay.qrCode.fetchAllPayments = forbidden;
-    razorpay.orders.create = async (data) => {
-      assert.equal(data.partial_payment, false);
-      assert.equal(data.amount, 10500);
-      assert.equal(data.currency, "INR");
-      return { ...data, status: "created", id: "order_Food" + ++created };
-    };
     razorpay.orders.fetchPayments = async () => ({ items: list });
     assert.equal(await ticket(), null);
-    await post("/payments/create", input, key, 409);
-    const session = await order();
-    assert.equal(session.checkoutKeyId, env.RAZORPAY_KEY_ID);
-    assert.equal(session.imageUrl, undefined);
-    assert.equal(session.amount, 10500);
-    assert.ok(!JSON.stringify(session).includes(env.RAZORPAY_KEY_SECRET));
-    const { id } = session;
+    await post("/payments/create", input, key, 503);
+    await post("/payments/create", {...input,checkoutQr:true}, key, 503);
+    assert.equal(await prisma.order.count({where:{restaurantId:restaurant.id}}),0);
+    const { id } = await order();
     for (const route of ["qr-status", "qr-cancel"])
       await post("/payments/" + route, { id }, b.key, 404);
     const paid = capture(id);

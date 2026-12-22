@@ -200,29 +200,15 @@ def selected_flow(contents):
     return flow
 
 
-def check_checkout_access(headers):
-    # Read status only. Never create a live order or print customer details.
-    for endpoint in ("orders", "payments"):
-        conn = http.client.HTTPSConnection("api.razorpay.com", timeout=12)
-        try:
-            conn.request("GET", f"/v1/{endpoint}?count=1", headers=headers)
-            status = conn.getresponse().status
-        finally:
-            conn.close()
-        if status != 200:
-            raise SetupError(f"Live {endpoint.title()} API HTTP {status}. Check merchant access. No changes saved.")
-    print("Orders and Payments API access OK. Confirm the desktop UPI QR on a paired kiosk.")
-
-
 def check_key_pair(key, secret, flow="direct_qr"):
+    if flow != "direct_qr":
+        raise SetupError("This kiosk requires direct UPI QR. Run python3 setup-razorpay.py enable --flow direct_qr.")
     validate_live_id(key)
     validate_secret("RAZORPAY_KEY_SECRET", secret)
     if secret.startswith(("rzp_live_", "rzp_test_", "RAZORPAY_KEY_SECRET=", '"')) or "***" in secret:
         raise SetupError("Enter the original unmasked API Key Secret only. Omit quotes and field labels.")
     token = base64.b64encode((key + ":" + secret).encode()).decode()
     headers = {"Authorization": "Basic " + token, "Accept": "application/json"}
-    if flow == "checkout_qr":
-        return check_checkout_access(headers)
     reply = request("api.razorpay.com", "GET", QR_LIST + "?count=1", headers)
     if reply.get("entity") != "collection" or not isinstance(reply.get("items"), list):
         raise SetupError("Could not verify QR API read access.")
@@ -390,12 +376,11 @@ def verify(values, flow="direct_qr"):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["edit", "enable", "configure", "verify"],
-                        help="edit the full backend env, enable from saved values, configure with hidden prompts, or verify")
+    parser.add_argument("action", choices=["edit", "check-qr", "enable", "configure", "verify"],
+                        help="check-qr tests QR API read access without modifying the saved configuration")
     parser.add_argument("--review-paste", action="store_true",
                         help="with enable, review identical halves by length without displaying any secrets")
-    parser.add_argument("--flow", choices=["direct_qr", "checkout_qr"],
-                        help="with enable, use direct QR Codes or kiosk-side Standard Checkout UPI QR")
+    parser.add_argument("--flow", choices=["direct_qr"], help="switch a previous Checkout deployment to direct QR")
     args = parser.parse_args()
     if args.flow and args.action != "enable":
         parser.error("--flow is only available with enable")
@@ -408,6 +393,10 @@ def main():
     if not read_field(contents, "DATABASE_URL") or not read_field(contents, "JWT_SECRET"):
         raise SetupError("Select the existing API runtime file, not a template.")
     print("Backend runtime file:", target)
+    if args.action == "check-qr":
+        check_key_pair(read_field(contents, "RAZORPAY_KEY_ID"), read_field(contents, "RAZORPAY_KEY_SECRET"))
+        print("QR READ OK. No settings changed. Confirm QR creation separately on an installed kiosk.")
+        return
     if args.action == "edit":
         return edit_runtime(target, before, contents)
     if args.action == "enable":

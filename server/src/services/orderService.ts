@@ -1,10 +1,8 @@
 import { Prisma } from "@prisma/client";
 import type { z } from "zod";
 import {
-  DEFAULT_PACKAGING_CHARGE,
   STATUS_TRANSITIONS,
   getStationForCategory,
-  getTaxRateForCategory,
   type OrderDto,
   type OrderStatus,
   type PaymentMethod,
@@ -20,6 +18,7 @@ export type PlaceOrderInput = z.infer<typeof placeOrderSchema>;
 
 type CreateOrderOptions = {
   kioskId?: string;
+  expectedAmount?: number;
   paymentStatus?: PaymentStatus;
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
@@ -108,8 +107,7 @@ async function buildOrderPricing(input: PlaceOrderInput) {
   });
   const menuMap = new Map(menuItems.map((item) => [item.id, item]));
 
-  let subtotal = 0;
-  let tax = 0;
+  let subtotalPaise = 0;
   const orderItems: Prisma.OrderItemCreateWithoutOrderInput[] = [];
 
   for (const line of input.items) {
@@ -134,9 +132,7 @@ async function buildOrderPricing(input: PlaceOrderInput) {
       decimalNumber(menuItem.price) +
       decimalNumber(variant?.priceDelta) +
       addons.reduce((sum, addon) => sum + decimalNumber(addon.price), 0);
-    const lineSubtotal = unitPrice * line.quantity;
-    subtotal += lineSubtotal;
-    tax += lineSubtotal * getTaxRateForCategory(menuItem.category.name);
+    subtotalPaise += Math.round(unitPrice * 100) * line.quantity;
 
     orderItems.push({
       menuItem: { connect: { id: menuItem.id } },
@@ -152,7 +148,14 @@ async function buildOrderPricing(input: PlaceOrderInput) {
     });
   }
 
-  return { subtotal, tax, orderItems };
+  return { subtotal: subtotalPaise / 100, orderItems };
+}
+
+// Menu prices are final for both dine-in and takeaway. Keep the legacy
+// columns for reports and older receipts, without adding anything to the bill.
+function totals(subtotal: number, discount: number) {
+  const total = Math.max(0, Math.round((subtotal - discount) * 100)) / 100;
+  return { subtotal, tax: 0, discount, packagingCharge: 0, total };
 }
 
 async function calculateDiscount(tx: Prisma.TransactionClient, code: string | undefined, subtotal: number, restaurantId: string) {
@@ -177,10 +180,9 @@ async function calculateDiscount(tx: Prisma.TransactionClient, code: string | un
 }
 
 export async function quoteOrder(input:PlaceOrderInput) {
-  const {subtotal,tax} = await buildOrderPricing(input);
+  const {subtotal} = await buildOrderPricing(input);
   const {discount}=await calculateDiscount(prisma,input.promoCode,subtotal,input.restaurantId);
-  const packagingCharge=input.orderType==="takeaway"?DEFAULT_PACKAGING_CHARGE:0;
-  return {subtotal,tax,discount,packagingCharge,total:Number((subtotal+tax+packagingCharge-discount).toFixed(2))};
+  return totals(subtotal, discount);
 }
 
 export async function createOrder(
@@ -189,7 +191,6 @@ export async function createOrder(
   options: CreateOrderOptions = {}
 ) {
   const pricing = await buildOrderPricing(input);
-  const packagingCharge = input.orderType === "takeaway" ? DEFAULT_PACKAGING_CHARGE : 0;
   const paymentStatus =
     options.paymentStatus ?? "pending";
 
@@ -203,7 +204,9 @@ export async function createOrder(
     const ordersToday = await tx.order.count({
       where: { restaurantId, createdAt: { gte: startOfDay } }
     });
-    const total = Math.max(pricing.subtotal + pricing.tax + packagingCharge - discount, 0);
+    const { total, tax, packagingCharge } = totals(pricing.subtotal, discount);
+    if (options.expectedAmount !== undefined && Math.round(total * 100) !== options.expectedAmount)
+      throw new AppError(409, "Menu prices changed. Review your order again.");
 
     const created = await tx.order.create({
       data: {
@@ -213,7 +216,7 @@ export async function createOrder(
         orderType: toPrismaOrderType(input.orderType),
         status: "NEW",
         subtotal: money(pricing.subtotal),
-        tax: money(pricing.tax),
+        tax: money(tax),
         packagingCharge: money(packagingCharge),
         discount: money(discount),
         total: money(total),

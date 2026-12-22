@@ -39,11 +39,11 @@ export const KDS_ROLES: Role[] = ["admin", "manager", "staff", "kitchen"];
 export const CASHIER_ROLES: Role[] = ["admin", "manager", "cashier"];
 
 export const DEFAULT_TAX_RATES = {
-  food: 0.05,
-  beverage: 0.18
+  food: 0,
+  beverage: 0
 } as const;
 
-export const DEFAULT_PACKAGING_CHARGE = 10;
+export const DEFAULT_PACKAGING_CHARGE = 0;
 
 export const CATEGORY_STATIONS: Record<string, "Grill" | "Fry" | "Assembly" | "Drinks"> = {
   Burgers: "Grill",

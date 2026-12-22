@@ -412,8 +412,8 @@ adminRouter.get(
           interface: env.PRINTER_INTERFACE
         },
         taxRates: {
-          food: 5,
-          beverage: 18
+          food: 0,
+          beverage: 0
         }
       }
     });

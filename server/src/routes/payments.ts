@@ -16,7 +16,10 @@ import { broadcastNewOrder } from "../config/socket.js";
 import { paymentRateLimiter } from "../middleware/rateLimit.js";
 
 // Reject codes from stale clients before calculating a price or creating an order.
-const kioskOrder = placeOrderSchema.extend({ promoCode: z.never().optional() });
+const kioskOrder = placeOrderSchema.extend({
+  promoCode: z.never().optional(),
+  expectedAmount: z.number().int().positive().safe().optional(),
+});
 function checkProducts(kiosk: Awaited<ReturnType<typeof device>>, input: z.infer<typeof kioskOrder>) {
   if (!kiosk.allProducts && input.items.some(item => !kiosk.productIds.includes(item.menuItemId)))
     throw new AppError(409,"An item is no longer on this kiosk's menu. Please review your cart.");
@@ -58,11 +61,12 @@ paymentsRouter.post(
       restaurantId: kiosk.restaurantId,
     });
     checkProducts(kiosk, input);
-    if (env.RAZORPAY_FLOW === "checkout_qr" && req.body.checkoutQr !== true)
-      throw new AppError(409, "Update the kiosk website for UPI Checkout.");
+    if (env.RAZORPAY_FLOW !== "direct_qr")
+      throw new AppError(503, "Direct UPI QR is unavailable. Please contact staff.");
     const order = await createOrder(kiosk.restaurantId, input, {
       kioskId: kiosk.id,
       paymentStatus: "pending",
+      expectedAmount: input.expectedAmount,
     });
     res.set("Cache-Control", "no-store").json(await issueQr(order));
   }),

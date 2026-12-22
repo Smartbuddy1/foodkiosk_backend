@@ -1,5 +1,4 @@
-import { env } from "../config/env.js";
-import { checkCheckoutQr, issueCheckoutQr } from "./checkoutQr.js";
+import { checkCheckoutQr } from "./checkoutQr.js";
 import { EventEmitter, once } from "node:events";
 import { prisma } from "../config/prisma.js";
 import { broadcastNewOrder } from "../config/socket.js";
@@ -67,7 +66,6 @@ export async function issueQr(order: { id: number; total: number }) {
   try {
     if (amount < 100)
       throw new AppError(400, "UPI payment requires at least ₹1");
-    if (env.RAZORPAY_FLOW === "checkout_qr") return await issueCheckoutQr(order);
     const qr = await gateway().create({
       type: "upi_qr",
       name: "Food Kiosk",

@@ -36,9 +36,9 @@ and QR reconciliation. Keep the production JWT, HTTPS and PostgreSQL settings.
 Publish the frontend's `build:demo` for browser-only simulated receipts.
 Check for `"paymentsEnabled":false` in the Food health response. To accept
 real payments later, run `python3 setup-razorpay.py edit` in `deploy/backend` to
-fill the three Razorpay fields in that same file. For a direct scan via desktop
-Standard Checkout, run `python3 setup-razorpay.py enable --flow checkout_qr`.
-For standalone QR Codes, use `--flow direct_qr`. Confirm API access, then follow the [API rollout and verification steps](deploy/backend/RAZORPAY.md).
+fill the three Razorpay fields in that same file. Run `python3 setup-razorpay.py check-qr`
+and then `python3 setup-razorpay.py enable --flow direct_qr`. If either fails, stop
+before restarting the API or updating the website. Follow the [API rollout and verification steps](deploy/backend/RAZORPAY.md).
 
 Add `DATABASE_URL` to `runtime.env`, including when upgrading from an older
 template. Substitute the private host and URL-encoded password:

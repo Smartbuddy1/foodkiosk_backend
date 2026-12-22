@@ -1,57 +1,10 @@
 import { prisma } from "../config/prisma.js";
 import { AppError } from "../middleware/error.js";
 import { razorpay } from "./paymentService.js";
-import { env } from "../config/env.js";
 import { getOrder } from "./orderService.js";
 import { broadcastNewOrder } from "../config/socket.js";
 
-export async function issueCheckoutQr(order: { id: number; total: number }) {
-  const amount = Math.round(order.total * 100);
-  if (
-    !razorpay ||
-    !env.RAZORPAY_KEY_ID ||
-    amount < 100 ||
-    !Number.isSafeInteger(amount)
-  )
-    throw new AppError(400, "Check the UPI amount and merchant setup.");
-  const paymentOrder = await razorpay.orders
-    .create({
-      amount,
-      currency: "INR",
-      partial_payment: false,
-      receipt: "food-" + order.id,
-      notes: { food_order: String(order.id) },
-    })
-    .catch(() => {
-      throw new AppError(
-        502,
-        "Could not create the Razorpay order. Check Orders access.",
-      );
-    });
-  if (
-    !/^order_[A-Za-z0-9]+$/.test(paymentOrder.id) ||
-    paymentOrder.status !== "created" ||
-    Number(paymentOrder.amount) !== amount ||
-    paymentOrder.currency !== "INR"
-  )
-    throw new AppError(502, "Invalid Razorpay order response.");
-  const expiresAt = Date.now() + 180000;
-  await prisma.order.update({
-    where: { id: order.id },
-    data: {
-      razorpayOrderId: paymentOrder.id,
-      qrExpiresAt: new Date(expiresAt),
-    },
-  });
-  // Checkout needs the public key ID. Both secrets stay on the API host.
-  return {
-    id: paymentOrder.id,
-    amount,
-    expiresAt,
-    checkoutKeyId: env.RAZORPAY_KEY_ID,
-  };
-}
-
+// Previously issued Checkout orders can still report a late capture.
 type Options = {
   kioskId?: string;
   cancel?: boolean;
