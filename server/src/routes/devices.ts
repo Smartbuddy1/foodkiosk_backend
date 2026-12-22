@@ -5,6 +5,7 @@ import { createHash, randomBytes, createPublicKey, verify } from "node:crypto";
 import { z } from "zod";
 import { prisma } from "../config/prisma.js";
 import { authenticate, authorize } from "../middleware/auth.js";
+import { authRateLimiter } from "../middleware/rateLimit.js";
 import { AppError } from "../middleware/error.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 
@@ -37,6 +38,19 @@ export async function device(req: Request) {
     throw new AppError(403, "Kiosk disabled");
   return kiosk;
 }
+// Reopen an existing, still-authorized Windows profile. Never issue a new
+// key or accept an expired setup code as proof of device identity here.
+devicesRouter.post(
+  "/resume",
+  authRateLimiter,
+  asyncHandler(async (req, res) => {
+    const { kioskCode } = z.object({ kioskCode: codeSchema }).strict().parse(req.body);
+    const kiosk = await device(req);
+    if (kiosk.kioskCode !== kioskCode)
+      throw new AppError(403, "Saved pairing does not match this kiosk.");
+    res.set("Cache-Control", "no-store").json({ resumed: true, kioskCode });
+  }),
+);
 devicesRouter.get(
   "/",
   authenticate,
@@ -322,7 +336,7 @@ devicesRouter.post(
       kiosk.updateStatus === "Check requested" && !!req.body.agentVersion;
     // A new request arriving after the read must survive until the next heartbeat.
     const updated = await prisma.kiosk.updateMany({
-      where: { id: kiosk.id, updateStatus: kiosk.updateStatus },
+      where: { id: kiosk.id, keyHash: kiosk.keyHash, enabled: true, updateStatus: kiosk.updateStatus },
       data: {
         lastSeen: new Date(),
         issue,
@@ -343,6 +357,8 @@ devicesRouter.post(
           .parse(req.body),
       },
     });
+    // A late heartbeat must not undo a reset or fetch tickets with a revoked key.
+    if (!updated.count) await device(req);
     if (updated.count && req.body.agentVersion) {
       const latest = await prisma.updateCheck.findFirst({
         where: { kioskId: kiosk.id, rcVersion:null, status: { in: ["Queued", "Checking"] } },

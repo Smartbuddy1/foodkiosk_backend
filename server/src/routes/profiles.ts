@@ -163,20 +163,34 @@ profiles.post(
     // Changing setup credentials revokes the previous machine immediately.
     // Keep the existing credentials intact if any order still needs the device.
     await prisma.$transaction(async db => {
+      const active = await db.kiosk.findUniqueOrThrow({
+        where: { id },
+        select: {
+          enabled: true,
+          restaurant: { select: { isActive: true } },
+          project: { select: { isActive: true } },
+        },
+      });
+      if (!active.restaurant.isActive || active.project?.isActive === false)
+        throw new AppError(409, "Activate this client and project before reconnecting the Mini PC.");
+      if (!active.enabled)
+        throw new AppError(409, "Enable the kiosk in Service before reconnecting the Mini PC.");
       const changed = await db.kiosk.updateMany({
         where: {
-          id,
+          id, enabled: true,
+          restaurant: { isActive: true },
+          AND: [{ OR: [{ projectId: null }, { project: { isActive: true } }] }],
           OR: [{ lastSeen: null }, { lastSeen: { lt: new Date(Date.now() - 30000) } }],
         },
         data: {
           kioskCode, ...setup, keyHash: randomBytes(32).toString("hex"),
-          lastSeen: null, agentVersion: null, rcHash:null, issue: "Printer issue",
+          lastSeen: null, agentVersion: null, rcHash:null, updateStatus: null, issue: null,
         },
       });
       if (!changed.count)
         throw new AppError(409, "Close the previous kiosk for 30 seconds before setting a new passcode.");
       await db.updateCheck.updateMany({
-        where:{kioskId:id,rcVersion:{not:null},status:{in:["Offered","Ready","Paused","Applying"]}},
+        where:{kioskId:id,status:{in:["Queued","Checking","Offered","Ready","Paused","Applying"]}},
         data:{status:"Cancelled"},
       });
       const busy = await db.order.findFirst({

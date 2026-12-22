@@ -769,6 +769,10 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     await post("/devices/pair",{kioskCode,passcode:"0000000000"},"",403);
     const {key}=await post("/devices/pair",{kioskCode,passcode},"");
     assert.match(key,/^[a-f0-9]{64}$/);
+    await post("/devices/resume",{kioskCode},"",401);
+    await post("/devices/resume",{kioskCode},b.key,403);
+    await post("/devices/resume",{kioskCode:"WRONG-ID"},key,403);
+    assert.deepEqual(await post("/devices/resume",{kioskCode},key),{resumed:true,kioskCode});
     await post("/devices/pair",{kioskCode,passcode},"",403);
     const heartbeat=await post("/devices/heartbeat",{issue:null},key);
     assert.equal(heartbeat.kioskId,id);
@@ -810,6 +814,7 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     assert.equal(reset.kioskCode,reissue.kioskCode);
     assert.ok(!reset.passcode && !reset.key && !reset.setupHash);
     await post("/devices/heartbeat",{issue:null},key,403);
+    await post("/devices/resume",{kioskCode},key,403);
     await prisma.kiosk.update({where:{id},data:{setupExpires:new Date(0)}});
     await post("/devices/pair",reissue,"",403);
     const fresh={...reissue,passcode:"9876543210"};
@@ -818,6 +823,22 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     const renewed=await post("/devices/pair",fresh,"");
     await post("/devices/pair",fresh,"",403);
     await post("/devices/heartbeat",{issue:null},renewed.key);
+    await scoped(path, "PATCH", {enabled:false}, 2, 204);
+    await post("/devices/resume",{kioskCode:fresh.kioskCode},renewed.key,403);
+    await post(path+"/setup",fresh,"",409,headers);
+    await scoped(path, "PATCH", {enabled:true}, 2, 204);
+    await prisma.kiosk.update({where:{id},data:{lastSeen:new Date(Date.now()-60000)}});
+    // The same ID and digits can be reissued without replacing the kiosk or its menu.
+    await post(path+"/setup",fresh,"",200,headers);
+    await post("/devices/resume",{kioskCode:fresh.kioskCode},renewed.key,403);
+    await prisma.kiosk.update({where:{id},data:{setupExpires:new Date(0)}});
+    await post("/devices/pair",fresh,"",403);
+    await post(path+"/setup",fresh,"",200,headers);
+    const again=await post("/devices/pair",fresh,"");
+    assert.notEqual(again.key,renewed.key);
+    assert.equal((await post("/devices/heartbeat",{issue:null},again.key)).kioskId,id);
+    assert.deepEqual((await scoped(menu,"GET",undefined,0,200)).items.map(i=>i.id),[a.product.id]);
+    await post("/devices/pair",fresh,"",403);
   });
   await t.test("Project isolation, suspension and signed update checks", async()=>{
     const headers={Authorization:"Bearer "+tokens[2],"Content-Type":"application/json"};
