@@ -316,13 +316,15 @@ export async function updateOrderStatus(
   const current = await getOrder(orderId, restaurantId);
   if(current.paymentStatus!=="paid")throw new AppError(409,"Payment required");
   const allowed = STATUS_TRANSITIONS[current.status].includes(nextStatus);
-  const canOverride = override && user?.role === "admin";
+  const canOverride = override && user?.role === "super_admin" && user.restaurantId === restaurantId &&
+    nextStatus === "collected" && (current.status === "new" || current.status === "preparing");
   if (!allowed && !canOverride) {
     throw new AppError(409, `Cannot move order from ${current.status} to ${nextStatus}`);
   }
 
   const updated = await prisma.order.update({
-    where: { id: orderId, restaurantId },
+    // A competing kitchen action or a refund must not be overwritten.
+    where: { id: orderId, restaurantId, status: toPrismaStatus(current.status), paymentStatus: "PAID" },
     data: { status: toPrismaStatus(nextStatus) },
     include: {
       items: {
@@ -331,6 +333,10 @@ export async function updateOrderStatus(
         }
       }
     }
+  }).catch((error: unknown) => {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025")
+      throw new AppError(409, "Order changed. Refresh the order list and try again.");
+    throw error;
   });
   const dto = serializeOrder(updated);
 

@@ -368,6 +368,53 @@ test("Captured orders print once per acknowledgement and stay with their kiosk",
     });
     tokens.push(signAccessToken({ ...user, role: user.role.toLowerCase() }));
   }
+  await t.test("Only a scoped Super Admin can skip preparation to collect a paid order", async () => {
+    const restaurantId = a.product.restaurantId;
+    const manager = await prisma.user.create({
+      data: { name: "Manager", role: "MANAGER", restaurantId, email: randomUUID() + "@test.local", passwordHash: "unused" },
+    });
+    const managerToken = signAccessToken({ ...manager, role: "manager" });
+    const superToken = tokens[2];
+    const change = async (token, status, expected, { client = restaurantId, override = true, id = order.id } = {}) => {
+      const response = await fetch(base + "/admin/orders/" + id + "/status", {
+        method: "PUT",
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/json", "x-client-id": client },
+        body: JSON.stringify({ status, override }),
+      });
+      const result = await response.json();
+      assert.equal(response.status, expected, result.message);
+      return result;
+    };
+
+    await change(tokens[0], "collected", 403);
+    await change(managerToken, "collected", 409);
+    await change(superToken, "collected", 400, { client: "" });
+    await change(superToken, "collected", 404, { client: b.product.restaurantId });
+    await change(superToken, "collected", 409, { override: false });
+    const collected = await change(superToken, "collected", 200);
+    assert.equal(collected.order.status, "collected");
+    assert.equal(collected.order.paymentStatus, "paid");
+    assert.equal(collected.order.total, order.total);
+    await change(superToken, "new", 409);
+    const saved = await prisma.order.findUniqueOrThrow({ where: { id: order.id } });
+    assert.equal(saved.status, "COLLECTED");
+    assert.equal(saved.paymentStatus, "PAID");
+    assert.ok(saved.printedAt);
+    const log = await prisma.staffActivityLog.findFirstOrThrow({ where: { action: "order.status_update" } });
+    assert.deepEqual(log.meta, { orderId: order.id, from: "new", to: "collected", override: true });
+
+    const pending = await prisma.order.create({ data: {
+      restaurantId, tokenNumber: 5001, orderType: "TAKEAWAY", subtotal: 100, tax: 0, total: 100, paymentMethod: "UPI",
+    } });
+    const rejected = await change(superToken, "collected", 409, { id: pending.id });
+    assert.equal(rejected.message, "Payment required");
+    const second = { id: pending.id };
+    await prisma.order.update({ where: second, data: { paymentStatus: "PAID" } });
+    await change(managerToken, "preparing", 200, second);
+    await change(managerToken, "collected", 409, second);
+    await change(superToken, "collected", 200, second);
+    await change(superToken, "cancelled", 409, second);
+  });
   await t.test(
     "Super Admin can create missing client logins and reset only the selected client's admin",
     async () => {

@@ -24,10 +24,13 @@ import { refundPayment } from "../services/paymentService.js";
 
 export const adminRouter = Router();
 
-adminRouter.use(asyncHandler(async(req,_res,next)=>{
+adminRouter.use(asyncHandler(async(req,res,next)=>{
   if(req.user?.role==="super_admin"){
     const id=req.header("x-client-id");
     if(!id || !await prisma.restaurant.findUnique({where:{id}})) throw new AppError(400,"Select a client");
+    // Keep the authenticated actor for order collection. Other client routes
+    // continue to use manager permissions inside the selected restaurant.
+    res.locals.scopedSuperAdmin = { ...req.user, restaurantId: id };
     req.user={...req.user,restaurantId:id,role:"manager"};
   }
   next();
@@ -266,7 +269,8 @@ adminRouter.put(
   authorize(...ADMIN_ROLES, ...KDS_ROLES, ...CASHIER_ROLES),
   asyncHandler(async (req, res) => {
     const input = statusUpdateSchema.parse(req.body);
-    const order = await updateOrderStatus(Number(req.params.id), req.user!.restaurantId!, input.status, req.user, input.override);
+    const actor: Express.User = res.locals.scopedSuperAdmin ?? req.user!;
+    const order = await updateOrderStatus(Number(req.params.id), req.user!.restaurantId!, input.status, actor, input.override);
     broadcastOrderStatus(order);
     res.json({ order });
   })
